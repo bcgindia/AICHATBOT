@@ -1,0 +1,19 @@
+# Local credentials and environment overrides; keep the safe template in Git.
+.env
+.env.*
+!.env.example
+
+# Python virtual environments, bytecode, and test cache.
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Frontend dependencies and build output.
+node_modules/
+frontend/dist/
+
+# Generated inventory, local catalog, and runtime logs.
+.aichatbot/
+logs/

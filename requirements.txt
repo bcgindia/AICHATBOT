@@ -1,0 +1,6 @@
+#venv
+fastapi
+uvicorn
+pydantic
+uopy
+python-dotenv
