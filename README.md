@@ -9,6 +9,30 @@ configuration and UniVerse session/dictionary access are in `api/core`; and
 endpoint business logic is in `api/services`. The existing `inventory.py`,
 `search_index.py`, and `service_templates.py` modules remain in use.
 
+## UniBasic static analysis
+
+The standalone `unibasic` package provides a source-located lexer, partial
+parser, AST, and evidence-backed semantic extraction through `parse_source()`
+and `analyze()`. It recognizes program/subroutine headers and parameters,
+assignments and dynamic-array references, IF/ELSE, LOOP, FOR/NEXT, BEGIN CASE,
+file operations, CALL/GOSUB/GOTO, includes, EQUATEs, and common error and
+output statements. Parse results expose `valid`, `partially_parsed`, or
+`invalid` status. Semantic facts retain source text and locations and are
+classified as `direct`, `inferred`, `unresolved`, or `invalid`; malformed
+constructs are kept in a separate invalid-facts collection rather than
+reported as confirmed file or output behavior. Parameter usage records
+individual reads and writes, while parameter direction remains unresolved.
+Inventory ingestion now invokes this analyzer for discovered program source
+and persists semantic facts and parser diagnostics in the guarded SQLite
+catalog, keyed by canonical source identity and content hash. Unchanged source
+hashes reuse the cached parse result.
+
+Unsupported or opaque syntax produces diagnostics and remains available as
+source evidence. Parsing is static: it does not execute UniBasic, connect to
+U2, or modify source files. Dynamic calls, include resolution, and
+runtime-dependent behavior remain explicitly inferred, ambiguous, or
+unresolved when source evidence is insufficient.
+
 ## Run locally (Windows)
 
 Install the backend dependencies once from the project root and create a local
@@ -191,6 +215,15 @@ search using `POST /intelligence/inventory/search` with `query`, optional
 paged (`offset` and `limit`, default 100); request `include_graph=true` to
 include graph nodes and edges.
 
+Before creating or changing the inventory, SQLite catalog, SQLite journal
+sidecars, or inventory temporary files, the backend validates the resolved
+destination against the current account and configured source roots. It rejects
+overlapping paths, symbolic links and Windows reparse points, and multiply
+linked files; if the physical destination cannot be established, the write is
+refused. SQLite transient storage is kept in memory. Source discovery and source
+file reads remain read-only. UOPY inventory enrichment opens and reads file and
+dictionary metadata; it does not issue UniVerse record or index mutations.
+
 The scanner reports program signatures and purpose comments, MVIS-like
 subroutine parameters, literal file opens, `CALL`/`GOSUB` dependencies,
 database operation sites, record attribute references, conversion routines,
@@ -211,6 +244,32 @@ silently alter source-derived facts. SQLite is the built-in metadata store.
 Ingestion creates normalized tables for programs, files, dictionary fields,
 dependencies, graph nodes/edges, and source lines. SQLite
 FTS5 indexes identifiers, source lines, and enriched program documents.
+The evidence-backed dependency graph is stored additively in the same SQLite
+catalog. Its nodes and edges retain source identities, content hashes,
+locations, source excerpts, confidence, and resolution status. It models
+program calls and callers, local GOSUB/GOTO labels, include references,
+Universe-file references, control-flow evidence, parameter argument flow,
+returning variables, selections, validation, output, and error-handling
+evidence. A source reference to a Universe file does not verify that the file
+exists at runtime. Parse diagnostics and invalid constructs remain available
+separately and do not become confirmed dependency facts.
+
+Dependency APIs are backend-only:
+
+- `GET /intelligence/dependencies/status` reports the latest analysis status,
+  per-program parse status, diagnostics, and scan-root completeness.
+- `GET /intelligence/dependencies?program=<name>&direction=dependencies`
+  returns direct dependencies; `depth` (1-10) enables bounded transitive
+  traversal. Use `direction=dependents` for reverse relationships.
+- `GET /intelligence/dependencies/trace?source=<name>&target=<name>` returns
+  bounded, evidence-bearing static call paths.
+- `GET /intelligence/dependencies/cycles` reports strongly connected call
+  groups and their call-site evidence.
+
+Incomplete scans are marked `partial`; cancelled scans mark the prior graph
+`stale` and do not replace its analysis evidence. Static and inferred calls
+are distinguished, while dynamic or multiply matched targets remain
+unresolved or ambiguous rather than being presented as established workflow.
 
 Exact mode searches catalog entities and source fragments. Semantic mode uses
 a local TF-IDF vector index across purpose comments, dictionary descriptions,

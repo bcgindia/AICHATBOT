@@ -18,3 +18,5 @@ class InventorySearchRequest(BaseModel):
     query: str = Field(min_length=1, max_length=500)
     mode: str = Field(default="hybrid", pattern="^(exact|semantic|hybrid)$")
     limit: int = Field(default=25, ge=1, le=100)
+
+

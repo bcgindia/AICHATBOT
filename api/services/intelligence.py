@@ -1,12 +1,15 @@
 import json
 import logging
+import uuid
+from functools import wraps
 
 import uopy
 from fastapi import HTTPException, Query
 
 import inventory as code_inventory
 import search_index
-from api.core.config import ACCOUNT_ROOT, CATALOG_PATH, INVENTORY_PATH
+from api.core.config import ACCOUNT_ROOT, CATALOG_PATH, INVENTORY_PATH, source_roots
+from api.core.filesystem_safety import protect_paths
 from api.core.universe import read_dictionary_fields as _read_dictionary_fields
 from api.core.universe import require_file as _require_file
 from api.core.universe import universe_session
@@ -19,6 +22,16 @@ from api.services.service_programs import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _protect_configured_sources(function):
+    @wraps(function)
+    def guarded(*args, **kwargs):
+        with protect_paths([ACCOUNT_ROOT, *source_roots()]):
+            return function(*args, **kwargs)
+
+    return guarded
+
 
 # Add dictionary metadata read from UniVerse for literal source file references.
 def _enrich_inventory_dictionaries(inventory: dict[str, object]) -> list[str]:
@@ -152,19 +165,36 @@ def search_repository(request: RepositorySearchRequest):
         raise HTTPException(status_code=503, detail="Repository source search is unavailable.") from exc
 
 # Build and persist a source inventory enriched with live UniVerse dictionaries.
-def ingest_code_inventory():
+@_protect_configured_sources
+def ingest_code_inventory(incremental: bool = True, batch_size: int = 100):
+    run_id = uuid.uuid4().hex
     try:
+        existing_inventory = None
+        if incremental:
+            try:
+                existing_inventory = code_inventory.read_inventory(INVENTORY_PATH)
+            except (FileNotFoundError, ValueError, json.JSONDecodeError):
+                existing_inventory = None
         inventory = code_inventory.build_inventory(
             ACCOUNT_ROOT,
             include_source_text=True,
+            existing_inventory=existing_inventory,
+            incremental=incremental,
+            source_roots=source_roots(),
         )
         warnings = _enrich_inventory_dictionaries(inventory)
-        sqlite_catalog = search_index.ingest_inventory(inventory, CATALOG_PATH)
+        sqlite_catalog = search_index.ingest_inventory(
+            inventory,
+            CATALOG_PATH,
+            incremental=incremental,
+            batch_size=batch_size,
+            run_id=run_id,
+        )
         for program in inventory["programs"]:
             program.pop("_source_text", None)
         code_inventory.write_inventory(inventory, INVENTORY_PATH)
         return {
-            "status": "ingested",
+            "status": "cancelled" if sqlite_catalog.get("cancelled") else "ingested",
             "inventory_path": str(INVENTORY_PATH),
             "program_count": inventory["program_count"],
             "file_count": inventory["file_count"],
@@ -172,12 +202,149 @@ def ingest_code_inventory():
             "warnings": warnings,
             "limitations": inventory["limitations"],
             "sqlite_catalog": sqlite_catalog,
+            "index_run_id": run_id,
+            "index_status": "cancelled" if sqlite_catalog.get("cancelled") else "complete",
+            "new_files": sqlite_catalog.get("new_files", 0),
+            "changed_files": sqlite_catalog.get("changed_files", 0),
+            "unchanged_files": sqlite_catalog.get("unchanged_files", 0),
+            "deleted_files": sqlite_catalog.get("deleted_files", 0),
         }
     except FileNotFoundError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     except (OSError, ValueError, RuntimeError, uopy.UOError) as exc:
         logger.exception("Unable to ingest the UniBasic source inventory")
         raise HTTPException(status_code=503, detail="UniBasic source inventory ingestion failed.") from exc
+
+
+@_protect_configured_sources
+def get_inventory_index_status():
+    try:
+        return search_index.get_index_status(CATALOG_PATH)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="Index status is unavailable.") from exc
+
+
+@_protect_configured_sources
+def get_dependency_analysis_status():
+    try:
+        return search_index.get_dependency_analysis_status(CATALOG_PATH)
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="Dependency analysis status is unavailable.") from exc
+
+
+@_protect_configured_sources
+def get_program_dependency_graph(
+    program: str,
+    direction: str = "dependencies",
+    depth: int = 1,
+    limit: int = 250,
+):
+    try:
+        return search_index.get_program_dependency_graph(
+            program,
+            direction=direction,
+            depth=depth,
+            limit=limit,
+            path=CATALOG_PATH,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Program was not found in dependency analysis.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, RuntimeError) as exc:
+        logger.exception("Unable to query UniBasic dependency relationships")
+        raise HTTPException(status_code=503, detail="Dependency relationships are unavailable.") from exc
+
+
+@_protect_configured_sources
+def trace_dependency_workflow(
+    source: str,
+    target: str,
+    max_depth: int = 10,
+    limit: int = 50,
+):
+    try:
+        return search_index.trace_dependency_workflow(
+            source,
+            target,
+            max_depth=max_depth,
+            limit=limit,
+            path=CATALOG_PATH,
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Workflow source or target was not found.") from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, RuntimeError) as exc:
+        logger.exception("Unable to trace UniBasic dependency workflow")
+        raise HTTPException(status_code=503, detail="Dependency workflow tracing is unavailable.") from exc
+
+
+@_protect_configured_sources
+def get_dependency_cycles(limit: int = 100):
+    try:
+        return search_index.get_dependency_cycles(limit=limit, path=CATALOG_PATH)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except (OSError, RuntimeError) as exc:
+        logger.exception("Unable to find UniBasic dependency cycles")
+        raise HTTPException(status_code=503, detail="Dependency cycle analysis is unavailable.") from exc
+
+
+@_protect_configured_sources
+def get_inventory_index_run_status(run_id: str):
+    try:
+        return search_index.get_index_run(run_id, CATALOG_PATH)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Index run was not found.") from exc
+    except (OSError, RuntimeError, ValueError) as exc:
+        raise HTTPException(status_code=503, detail="Index run status is unavailable.") from exc
+
+
+@_protect_configured_sources
+def cancel_inventory_index_run(run_id: str):
+    return search_index.cancel_index_run(run_id, CATALOG_PATH)
+
+
+@_protect_configured_sources
+def resume_inventory_index_run(run_id: str, batch_size: int = 100):
+    try:
+        existing_inventory = None
+        try:
+            existing_inventory = code_inventory.read_inventory(INVENTORY_PATH)
+        except (FileNotFoundError, ValueError, json.JSONDecodeError):
+            existing_inventory = None
+        inventory = code_inventory.build_inventory(
+            ACCOUNT_ROOT,
+            include_source_text=True,
+            existing_inventory=existing_inventory,
+            incremental=True,
+            source_roots=source_roots(),
+        )
+        warnings = _enrich_inventory_dictionaries(inventory)
+        sqlite_catalog = search_index.resume_inventory(
+            run_id,
+            inventory,
+            CATALOG_PATH,
+            batch_size=batch_size,
+        )
+        for program in inventory["programs"]:
+            program.pop("_source_text", None)
+        code_inventory.write_inventory(inventory, INVENTORY_PATH)
+        return {
+            "status": "resumed",
+            "inventory_path": str(INVENTORY_PATH),
+            "index_run_id": run_id,
+            "warnings": warnings,
+            "sqlite_catalog": sqlite_catalog,
+        }
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="Index run was not resumable.") from exc
+    except HTTPException:
+        raise
+    except (OSError, ValueError, RuntimeError, uopy.UOError) as exc:
+        logger.exception("Unable to resume the UniBasic source inventory")
+        raise HTTPException(status_code=503, detail="UniBasic source inventory resume failed.") from exc
 
 # Return a paged view of the most recently persisted inventory.
 def get_code_inventory(
@@ -218,6 +385,7 @@ def get_code_inventory(
         raise HTTPException(status_code=503, detail="The persisted UniBasic inventory is unavailable or invalid.") from exc
 
 # Combine exact source/entity search with lexical retrieval over parsed business metadata.
+@_protect_configured_sources
 def search_code_inventory(request: InventorySearchRequest):
     if search_index.is_configured():
         try:

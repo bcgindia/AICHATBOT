@@ -3,10 +3,13 @@ import json
 import logging
 import os
 import re
-import tempfile
+import secrets
+import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+
+from api.core.filesystem_safety import validate_write_destination
 
 
 logger = logging.getLogger(__name__)
@@ -14,12 +17,135 @@ MAX_SOURCE_BYTES = 5_000_000
 OUTPUT_PARAMETERS = {"RESPONSE", "RESPONSEDATA", "HTTPSTATUS", "ERRORMESSAGE", "REQUESTURL"}
 
 
+def walk_with_status(root: Path) -> tuple[list[tuple[Path, list[str], list[str]]], list[dict[str, str]]]:
+    """Walk a root and retain traversal errors instead of silently marking it complete."""
+    visited: list[tuple[Path, list[str], list[str]]] = []
+    errors: list[dict[str, str]] = []
+
+    def onerror(error: OSError) -> None:
+        filename = getattr(error, "filename", None)
+        errors.append({
+            "path": str(filename) if filename else str(root),
+            "category": "permission" if getattr(error, "errno", None) in {1, 13} else "traversal",
+            "message": str(error).replace(str(root), "<source-root>"),
+        })
+
+    for current, directories, filenames in os.walk(
+        root,
+        topdown=True,
+        onerror=onerror,
+        followlinks=False,
+    ):
+        current_path = Path(current)
+        directories[:] = sorted(
+            name for name in directories
+            if not (current_path / name).is_symlink()
+            and name.casefold() not in {".git", ".venv", "venv", "node_modules", "__pycache__"}
+        )
+        visited.append((current_path, list(directories), list(filenames)))
+    return visited, errors
+
+
+def content_hash(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def canonical_identity(path: Path) -> str:
+    resolved = path.resolve()
+    normalized = str(resolved)
+    if os.name == "nt" and resolved.exists():
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            CreateFileW = ctypes.windll.kernel32.CreateFileW
+            CreateFileW.argtypes = [
+                wintypes.LPCWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                ctypes.c_void_p,
+                wintypes.DWORD,
+                wintypes.DWORD,
+                wintypes.HANDLE,
+            ]
+            CreateFileW.restype = wintypes.HANDLE
+            GetFinalPathNameByHandleW = ctypes.windll.kernel32.GetFinalPathNameByHandleW
+            GetFinalPathNameByHandleW.argtypes = [
+                wintypes.HANDLE,
+                wintypes.LPWSTR,
+                wintypes.DWORD,
+                wintypes.DWORD,
+            ]
+            GetFinalPathNameByHandleW.restype = wintypes.DWORD
+            CloseHandle = ctypes.windll.kernel32.CloseHandle
+            CloseHandle.argtypes = [wintypes.HANDLE]
+            CloseHandle.restype = wintypes.BOOL
+
+            INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
+            handle = CreateFileW(
+                str(resolved),
+                0,
+                0x1 | 0x2,
+                None,
+                3,
+                0x02000000,
+                None,
+            )
+            if handle and handle != INVALID_HANDLE_VALUE:
+                buffer = ctypes.create_unicode_buffer(32768)
+                length = GetFinalPathNameByHandleW(handle, buffer, len(buffer), 0)
+                CloseHandle(handle)
+                if length:
+                    normalized = buffer.value
+                    if normalized.startswith("\\\\?\\"):
+                        normalized = normalized[4:]
+        except (AttributeError, OSError):
+            normalized = str(resolved)
+    else:
+        normalized = os.path.normpath(normalized)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def classify_source_file(path: Path, source: str | None = None) -> dict[str, str]:
+    suffix = path.suffix.casefold()
+    name = path.name.casefold()
+    if suffix in {".json", ".yaml", ".yml", ".xml", ".conf", ".cfg", ".ini", ".toml"}:
+        file_type = "configuration"
+    elif suffix in {".d", ".dict", ".dic"} or name.endswith(".dict"):
+        file_type = "dictionary"
+    elif suffix in {".i", ".include", ".inc"} or name.endswith(".include"):
+        file_type = "include"
+    elif suffix in {".txt", ".csv", ".md"}:
+        file_type = "documentation"
+    else:
+        executable_markers = bool(source) and bool(re.search(
+            r"^\s*(SUBROUTINE|PROGRAM|INCLUDE|!\w)",
+            source,
+            flags=re.IGNORECASE | re.MULTILINE,
+        ))
+        file_type = "unibasic_source" if executable_markers or suffix in {"", ".bp", ".bas"} else "unknown"
+    purpose = {
+        "unibasic_source": "Rocket U2 UniBasic program or routine",
+        "include": "UniBasic include or shared source fragment",
+        "dictionary": "UniVerse dictionary or dictionary-related source",
+        "configuration": "Service or application configuration",
+        "documentation": "Supporting documentation",
+        "unknown": "Unclassified supporting source",
+    }[file_type]
+    return {"file_type": file_type, "classification": purpose}
+
+
 # Discover the UniBasic BP/.BP libraries that contain the source inventory to analyze.
 def find_source_directories(account_root: Path) -> list[Path]:
     # Discover BP libraries and any directory ending in .BP without following links.
     account_root = account_root.resolve()
     source_directories: list[Path] = []
-    for current, directories, _ in os.walk(account_root, topdown=True, followlinks=False):
+    walked, _ = walk_with_status(account_root)
+    for current, directories, _ in walked:
         current_path = Path(current)
         directories[:] = sorted(
             name
@@ -54,11 +180,79 @@ def iter_source_files(account_root: Path) -> list[tuple[Path, Path]]:
         for path in library.rglob("*"):
             if path.is_symlink() or not path.is_file():
                 continue
-            key = str(path.resolve()).casefold()
+            key = canonical_identity(path)
             files_by_path.setdefault(key, (library, path))
     return sorted(
         files_by_path.values(),
         key=lambda item: item[1].relative_to(account_root).as_posix().casefold(),
+    )
+
+
+def iter_discovered_files(source_roots: list[Path]) -> list[tuple[Path, Path]]:
+    """Enumerate source libraries and supporting files without duplicate physical paths."""
+    discovered: dict[str, tuple[Path, Path]] = {}
+    supporting_suffixes = {
+        ".i", ".inc", ".include", ".dict", ".dic",
+        ".json", ".yaml", ".yml", ".xml", ".conf", ".cfg", ".ini", ".toml",
+    }
+    for root in source_roots:
+        root = root.resolve()
+        if not root.is_dir():
+            continue
+        libraries = find_source_directories(root)
+        for library in libraries:
+            for path in library.rglob("*"):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                try:
+                    resolved = path.resolve()
+                    identity = canonical_identity(resolved)
+                    if identity not in discovered:
+                        discovered[identity] = (library, path)
+                except OSError:
+                    continue
+        walked, traversal_errors = walk_with_status(root)
+        for traversal_error in traversal_errors:
+            logger.warning(
+                "Source traversal error under %s: %s",
+                "<source-root>",
+                traversal_error["message"],
+            )
+        for current, directories, filenames in walked:
+            current_path = Path(current)
+            directories[:] = sorted(
+                name for name in directories
+                if not (current_path / name).is_symlink()
+                and name.casefold() not in {".git", ".venv", "venv", "node_modules", "__pycache__"}
+            )
+            for filename in sorted(filenames):
+                path = current_path / filename
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if path.suffix.casefold() not in supporting_suffixes and not filename.casefold().endswith(".include"):
+                    continue
+                try:
+                    resolved = path.resolve()
+                    identity = canonical_identity(resolved)
+                    if identity not in discovered:
+                        closest_library = next(
+                            (
+                                library for library in sorted(
+                                    libraries,
+                                    key=lambda item: -len(item.relative_to(root).parts),
+                                )
+                                if path.resolve().is_relative_to(library)
+                            ),
+                            root,
+                        )
+                        discovered[identity] = (closest_library, path)
+                except OSError:
+                    continue
+    return sorted(
+        discovered.values(),
+        key=lambda item: (
+            str(item[1].resolve()).casefold(),
+        ),
     )
 
 
@@ -291,27 +485,135 @@ def _analyze_program(source: str, path: Path, relative_path: str) -> dict[str, A
 
 
 # Build the cached inventory snapshot for the current account so catalog searches can reuse it.
-def build_inventory(account_root: Path, include_source_text: bool = False) -> dict[str, Any]:
+def build_inventory(
+    account_root: Path,
+    include_source_text: bool = False,
+    existing_inventory: dict[str, Any] | None = None,
+    incremental: bool = False,
+    source_roots: list[Path] | None = None,
+) -> dict[str, Any]:
     # Scan BP/.BP source trees into a deterministic, source-derived catalog.
     account_root = account_root.resolve()
     programs: list[dict[str, Any]] = []
     skipped: list[dict[str, str]] = []
-    available = find_source_directories(account_root)
+    source_files: list[dict[str, Any]] = []
+    existing_programs = {
+        str(item.get("source_path", "")).casefold(): item
+        for item in (existing_inventory or {}).get("programs", [])
+        if isinstance(item, dict)
+    }
+    roots = [root.resolve() for root in (source_roots or [account_root])]
+    available: list[Path] = []
+    root_status: dict[str, dict[str, Any]] = {}
+    for root in roots:
+        walked, traversal_errors = walk_with_status(root)
+        discovered = []
+        for current, directories, _ in walked:
+            current_path = Path(current)
+            if current_path == root:
+                continue
+            directory_name = current_path.name.casefold()
+            if directory_name == "bp" or directory_name.endswith(".bp"):
+                discovered.append(current_path)
+        discovered = sorted(
+            list(dict.fromkeys(discovered)),
+            key=lambda path: str(path).casefold(),
+        )
+        root_status[str(root)] = {
+            "status": "failed" if traversal_errors or not root.is_dir() else "complete",
+            "discovered_libraries": len(discovered),
+            "traversal_errors": traversal_errors,
+        }
+        available.extend(discovered)
+    available = sorted(
+        list(dict.fromkeys(available)),
+        key=lambda path: str(path).casefold(),
+    )
     if not available:
         raise FileNotFoundError("No BP or .BP source directory was found under the configured account root.")
 
-    for _, path in iter_source_files(account_root):
-        relative_path = path.relative_to(account_root).as_posix()
+    discovered_entries: dict[str, tuple[Path, Path]] = {}
+    for root in roots:
+        for library, path in iter_discovered_files([root]):
+            key = canonical_identity(path)
+            discovered_entries.setdefault(key, (library, path))
+    for library, path in sorted(discovered_entries.values(), key=lambda item: str(item[1].resolve()).casefold()):
+        root = next((root for root in roots if path.resolve().is_relative_to(root)), account_root)
         try:
-            if path.stat().st_size > MAX_SOURCE_BYTES:
-                skipped.append({"source_path": relative_path, "reason": "Source exceeds the 5 MB scan limit."})
+            relative_path = path.relative_to(root).as_posix()
+        except ValueError:
+            relative_path = str(path)
+        if root != account_root:
+            relative_path = f"{root.name}/{relative_path}"
+        stat = path.stat()
+        source_hash = content_hash(path)
+        identity = canonical_identity(path)
+        source_metadata = {
+            "canonical_identity": identity,
+            "canonical_path": str(path.resolve()),
+            "original_source_path": str(path),
+            "relative_source_path": relative_path,
+            "library_path": str(library),
+            "account_context": account_root.name,
+            "file_size": stat.st_size,
+            "last_modified": datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat(),
+            "content_hash": source_hash,
+            "discovery_status": "discovered",
+            "indexing_status": "pending",
+        }
+        try:
+            if stat.st_size > MAX_SOURCE_BYTES:
+                reason = "Source exceeds the 5 MB scan limit."
+                skipped.append({"source_path": relative_path, "reason": reason})
+                source_metadata.update({
+                    "indexing_status": "skipped",
+                    "skip_reason": reason,
+                })
+                source_files.append(source_metadata)
                 continue
             source = path.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             logger.exception("Unable to read source file %s during inventory", path)
             skipped.append({"source_path": relative_path, "reason": str(exc)})
+            source_metadata.update({
+                "indexing_status": "error",
+                "error": str(exc),
+            })
+            source_files.append(source_metadata)
+            continue
+        classification = classify_source_file(path, source)
+        source_metadata.update({
+            "file_type": classification["file_type"],
+            "classification": classification["classification"],
+        })
+        if classification["file_type"] in {"configuration", "dictionary", "include", "documentation"}:
+            source_metadata["indexing_status"] = "indexed"
+            source_files.append(source_metadata)
+            continue
+        existing = existing_programs.get(relative_path.casefold())
+        if incremental and existing and existing.get("content_hash") == source_hash:
+            program = dict(existing)
+            program.update(source_metadata)
+            program["indexing_status"] = "unchanged"
+            source_metadata["indexing_status"] = "unchanged"
+            source_files.append(source_metadata)
+            if include_source_text:
+                if "_source_text" not in program:
+                    try:
+                        program["_source_text"] = path.read_text(encoding="utf-8", errors="replace")
+                    except OSError:
+                        program["_source_text"] = ""
+            programs.append(program)
             continue
         program = _analyze_program(source, path, relative_path)
+        program.update(source_metadata)
+        if incremental:
+            status = "changed" if existing else "new"
+        else:
+            status = "indexed"
+        program["indexing_status"] = status
+        source_metadata["indexing_status"] = status
+        source_files.append(source_metadata)
         if include_source_text:
             program["_source_text"] = source
         programs.append(program)
@@ -367,6 +669,9 @@ def build_inventory(account_root: Path, include_source_text: bool = False) -> di
         "generated_at": generated,
         "source_root": str(account_root),
         "source_directories": [str(directory) for directory in available],
+        "source_roots": [str(root) for root in roots],
+        "root_status": root_status,
+        "source_files": source_files,
         "program_count": len(programs),
         "file_count": len(file_names),
         "programs": programs,
@@ -408,15 +713,49 @@ def build_inventory(account_root: Path, include_source_text: bool = False) -> di
 # Persist a built inventory to disk so later lookups do not need to re-scan source trees.
 def write_inventory(inventory: dict[str, Any], destination: Path) -> None:
     # Persist the catalog atomically without storing original source contents.
-    destination = destination.expanduser().resolve()
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
-    temporary_path = Path(temporary_name)
+    destination = validate_write_destination(destination)
+    parent = validate_write_destination(
+        destination.parent,
+        allow_protected_descendants=True,
+    )
+    parent.mkdir(parents=True, exist_ok=True)
+    destination = validate_write_destination(destination)
+    parent = validate_write_destination(
+        destination.parent,
+        allow_protected_descendants=True,
+    )
+    temporary_path: Path | None = None
+    descriptor: int | None = None
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_BINARY", 0)
+    for _ in range(100):
+        candidate = validate_write_destination(
+            parent / f".{destination.name}.{secrets.token_hex(12)}.tmp"
+        )
+        try:
+            descriptor = os.open(candidate, flags, 0o600)
+            temporary_path = candidate
+            break
+        except FileExistsError:
+            continue
+    if temporary_path is None or descriptor is None:
+        raise FileExistsError("Unable to allocate a unique inventory temporary file.")
+
+    descriptor_open = True
     try:
+        validate_write_destination(temporary_path)
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            descriptor_open = False
             json.dump(inventory, stream, ensure_ascii=True, separators=(",", ":"))
+        validate_write_destination(temporary_path)
+        validate_write_destination(destination)
         temporary_path.replace(destination)
-    except OSError:
+    except Exception:
+        if descriptor_open:
+            os.close(descriptor)
+        try:
+            validate_write_destination(temporary_path)
+        except OSError:
+            raise
         temporary_path.unlink(missing_ok=True)
         raise
 
