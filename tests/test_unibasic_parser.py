@@ -145,6 +145,25 @@ def test_select_predicate_is_retained_as_a_selection_fact():
     assert model.selections[0].evidence.startswith("SELECT")
 
 
+def test_readnext_preserves_result_consumption_evidence():
+    result = parse_source(
+        'SUBROUTINE CONSUME\n'
+        'EXECUTE CMD\n'
+        'LOOP\n'
+        'READNEXT REC.ID FROM CUSTOMER.LIST ELSE EXIT\n'
+        'READ CUSTOMER.REC FROM CUSTOMER.FILE, REC.ID ELSE RETURN\n'
+        'REPEAT\n'
+    )
+    model = analyze(result)
+    readnext_operations = [
+        fact for fact in model.operations
+        if fact.kind == "readnext"
+    ]
+    assert len(readnext_operations) == 1
+    assert readnext_operations[0].details["result_consumption"] == "readnext"
+    assert readnext_operations[0].details["handle"] == "CUSTOMER.LIST"
+
+
 def test_dynamic_array_commas_do_not_split_call_arguments():
     result = parse_source("PROGRAM CALLER\nCALL PROCESS(REC<1,2>, OUTPUT)\n")
 

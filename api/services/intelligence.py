@@ -203,7 +203,10 @@ def ingest_code_inventory(incremental: bool = True, batch_size: int = 100):
             "limitations": inventory["limitations"],
             "sqlite_catalog": sqlite_catalog,
             "index_run_id": run_id,
-            "index_status": "cancelled" if sqlite_catalog.get("cancelled") else "complete",
+            "index_status": sqlite_catalog.get(
+                "index_status",
+                "cancelled" if sqlite_catalog.get("cancelled") else "complete",
+            ),
             "new_files": sqlite_catalog.get("new_files", 0),
             "changed_files": sqlite_catalog.get("changed_files", 0),
             "unchanged_files": sqlite_catalog.get("unchanged_files", 0),
@@ -227,7 +230,10 @@ def get_inventory_index_status():
 @_protect_configured_sources
 def get_dependency_analysis_status():
     try:
-        return search_index.get_dependency_analysis_status(CATALOG_PATH)
+        return search_index.get_dependency_analysis_status(
+            CATALOG_PATH,
+            configured_roots=source_roots(),
+        )
     except (OSError, RuntimeError, ValueError) as exc:
         raise HTTPException(status_code=503, detail="Dependency analysis status is unavailable.") from exc
 
@@ -246,6 +252,7 @@ def get_program_dependency_graph(
             depth=depth,
             limit=limit,
             path=CATALOG_PATH,
+            configured_roots=source_roots(),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Program was not found in dependency analysis.") from exc
@@ -270,6 +277,7 @@ def trace_dependency_workflow(
             max_depth=max_depth,
             limit=limit,
             path=CATALOG_PATH,
+            configured_roots=source_roots(),
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Workflow source or target was not found.") from exc
@@ -283,7 +291,11 @@ def trace_dependency_workflow(
 @_protect_configured_sources
 def get_dependency_cycles(limit: int = 100):
     try:
-        return search_index.get_dependency_cycles(limit=limit, path=CATALOG_PATH)
+        return search_index.get_dependency_cycles(
+            limit=limit,
+            path=CATALOG_PATH,
+            configured_roots=source_roots(),
+        )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (OSError, RuntimeError) as exc:

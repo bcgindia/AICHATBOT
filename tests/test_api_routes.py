@@ -35,6 +35,9 @@ class ApiRouteRegressionTests(unittest.TestCase):
             ("POST", "/services/resolve"): "ServiceProgramRequest",
             ("POST", "/services/generate"): "ServiceProgramGenerationRequest",
             ("POST", "/services/generate-from-candidate"): "CandidateSourceCopyRequest",
+            ("GET", "/services/previews/{artifact_id}"): None,
+            ("GET", "/services/previews/{artifact_id}/download"): None,
+            ("GET", "/services/generation-audit/{request_id}"): None,
             ("POST", "/records/lookup"): "RecordLookupRequest",
             ("POST", "/records/interpret"): "RecordAskRequest",
         }
@@ -70,17 +73,21 @@ class ApiRouteRegressionTests(unittest.TestCase):
             "ServiceProgramRequest": {
                 "universe_file", "http_method", "input_parameters",
                 "selection_logic", "required_output_fields", "data_access_intent",
+                "response_format", "expected_record_volume",
+                "rejected_candidate_ids", "rejected_candidates",
             },
             "ServiceProgramGenerationRequest": {
                 "universe_file", "http_method", "input_parameters",
                 "selection_logic", "required_output_fields", "response_format",
                 "expected_record_volume", "data_access_intent", "allow_new_implementation",
+                "rejected_candidate_ids", "rejected_candidates",
             },
             "CandidateSourceCopyRequest": {
                 "universe_file", "http_method", "input_parameters",
                 "selection_logic", "required_output_fields", "response_format",
                 "expected_record_volume", "data_access_intent", "allow_new_implementation",
-                "selected_program",
+                "selected_program", "rejected_candidate_ids", "rejected_candidates",
+                "selected_candidate_identity",
             },
             "RecordLookupRequest": {"universe_file", "record_id", "fields"},
             "RecordAskRequest": {"universe_file", "request", "fields"},

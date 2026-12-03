@@ -8,6 +8,7 @@ from unittest.mock import patch
 import inventory
 import main
 import search_index
+from unibasic.dependencies import analyze_source
 
 
 class TestDependencyAnalysis:
@@ -358,6 +359,189 @@ class TestDependencyAnalysis:
             pass
         else:
             raise AssertionError("A prior source root leaked into the active dependency graph.")
+
+    def test_read_before_open_remains_unresolved_and_reopening_does_not_reclassify_prior_reads(self):
+        analysis = analyze_source(
+            'SUBROUTINE HANDLES\n'
+            'READ REC FROM F, ID ELSE RETURN\n'
+            'OPEN "FIRST.FILE" TO F\n'
+            'READ REC FROM F, ID ELSE RETURN\n'
+            'OPEN "SECOND.FILE" TO F\n'
+            'READ REC FROM F, ID ELSE RETURN\n'
+            'CLOSE F\n'
+        )
+        files = analysis["facts"]["files"]
+        access = [(item["evidence"], item["value"], item["details"].get("candidate_files"), item["details"].get("resolution_status")) for item in files]
+        read_access = [item for item in access if item[0].startswith("READ")]
+        assert read_access[0][2] == []
+        assert read_access[0][3] == "unresolved"
+        assert read_access[1][2] == ["FIRST.FILE"]
+        assert read_access[1][3] == "resolved"
+        assert read_access[2][2] == ["SECOND.FILE"]
+        assert read_access[2][3] == "resolved"
+
+    def test_branch_lineage_preserves_primary_and_alternate_paths(self):
+        analysis = analyze_source(
+            'SUBROUTINE BRANCHES(INPUT)\n'
+            'IF FLAG THEN\n'
+            'CUSTOMER.KEY = INPUT\n'
+            'END ELSE\n'
+            'CUSTOMER.KEY = FALLBACK\n'
+            'END\n'
+            'CALL CUSTOMER.PROGRAM(CUSTOMER.KEY)\n'
+        )
+        events = analysis["lineage_events"]
+        assignments = [item for item in events if item["kind"] == "assignment"]
+        primary = [item for item in assignments if any("primary" in scope for scope in item["branch_scope"])]
+        alternate = [item for item in assignments if any("alternate" in scope for scope in item["branch_scope"])]
+        call = next(item for item in events if item["kind"] == "call")
+        assert primary and primary[0]["target"] == "CUSTOMER.KEY"
+        assert alternate and alternate[0]["target"] == "CUSTOMER.KEY"
+        assert call["arguments"] == ["CUSTOMER.KEY"]
+
+    def test_dynamic_execute_result_consumption_is_distinguished_from_execution(self):
+        analysis = analyze_source(
+            'SUBROUTINE EXECUTE.CONSUME\n'
+            'CID = "123"\n'
+            'CMD = "SELECT CUSTOMER WITH CUSTOMER.ID = ":CID\n'
+            'EXECUTE CMD\n'
+            'LOOP\n'
+            'READNEXT REC.ID FROM CUSTOMER.LIST ELSE EXIT\n'
+            'READ CUSTOMER.REC FROM CUSTOMER.FILE, REC.ID ELSE RETURN\n'
+            'REPEAT\n'
+        )
+        execute = analysis["execute_facts"][0]
+        assert execute["readnext_consumed"] is True
+        assert execute["record_read_consumed"] is True
+        assert execute["result_status"] in {
+            "captured_and_consumed",
+            "captured_execution_unconsumed",
+            "outcome_unresolved",
+        }
+
+    def test_dynamic_execute_is_recorded_as_ambiguous_or_resolved(self):
+        resolved = analyze_source(
+            'SUBROUTINE EXECUTE.TEST\n'
+            'CID = "123"\n'
+            'CMD = "SELECT CUSTOMER WITH CUSTOMER.ID = ":CID\n'
+            'EXECUTE CMD\n'
+        )
+        execute = resolved["execute_facts"]
+        assert execute
+        assert execute[0]["kind"] == "execute"
+        assert execute[0]["selection"] is False
+
+        unresolved = analyze_source(
+            'SUBROUTINE EXECUTE.TEST\n'
+            'EXECUTE DYNAMIC.CMD\n'
+        )
+        execute = unresolved["execute_facts"]
+        assert execute
+        assert execute[0]["status"] in {"executed", "executed_with_ambiguity"}
+
+    def test_dynamic_call_reaching_assignment_is_execution_order_aware(self):
+        before = analyze_source(
+            'SUBROUTINE DYNAMIC\n'
+            'TARGET = "CALLEE"\n'
+            'CALL @TARGET\n'
+            'RETURN\n'
+        )
+        before_call = next(item for item in before["facts"]["calls"] if item["kind"] == "call")
+        assert before_call["details"]["reaching_values"] == ["CALLEE"]
+        assert before_call["details"]["resolution_status"] == "resolved"
+
+        after = analyze_source(
+            'SUBROUTINE DYNAMIC\n'
+            'CALL @TARGET\n'
+            'TARGET = "CALLEE"\n'
+            'RETURN\n'
+        )
+        after_call = next(item for item in after["facts"]["calls"] if item["kind"] == "call")
+        assert after_call["details"]["reaching_values"] == []
+        assert after_call["details"]["resolution_status"] == "unresolved"
+
+    def test_dynamic_call_branch_assignments_remain_ambiguous(self):
+        analysis = analyze_source(
+            'SUBROUTINE DYNAMIC\n'
+            'IF FLAG THEN\n'
+            'TARGET = "A"\n'
+            'END ELSE\n'
+            'TARGET = "B"\n'
+            'END\n'
+            'CALL @TARGET\n'
+        )
+        call = next(item for item in analysis["facts"]["calls"] if item["kind"] == "call")
+        assert set(call["details"]["reaching_values"]) == {"A", "B"}
+        assert call["details"]["resolution_status"] == "ambiguous"
+
+    def test_same_named_include_uses_containing_library_only(self):
+        first_library = self.bp
+        second_library = self.bp / "OTHER"
+        self.write("ONE.BP", "SUBROUTINE ONE\n$INCLUDE SHARED.DEFS.INC\n", first_library)
+        self.write("SHARED.DEFS.INC", "* First include\n", first_library)
+        self.write("SHARED.DEFS.INC", "* Second include\n", second_library)
+        built = self.build()
+        search_index.ingest_inventory(built, self.catalog)
+
+        include_edges = [
+            row for row in self.edge_rows("includes")
+            if "ONE.BP" in row[1]
+        ]
+        assert len(include_edges) == 1
+        assert include_edges[0][6] == "resolved"
+
+    def test_configured_root_mismatch_is_reported_by_dependency_queries(self):
+        self.write("ALPHA.BP", "SUBROUTINE ALPHA\nCALL TARGET\nRETURN\n")
+        built = self.build([self.account])
+        search_index.ingest_inventory(built, self.catalog)
+
+        status = search_index.get_dependency_analysis_status(
+            self.catalog,
+            configured_roots=[self.base / "DIFFERENT"],
+        )
+        assert status["status"] == "configuration_mismatch"
+        assert status["scope_status"] == "configuration_mismatch"
+
+        graph = search_index.get_program_dependency_graph(
+            "ALPHA",
+            path=self.catalog,
+            configured_roots=[self.base / "DIFFERENT"],
+        )
+        assert graph["status"] == "configuration_mismatch"
+        assert graph["edges"] == []
+
+    def test_explicit_external_routine_evidence_is_classified_known_external(self):
+        self.write(
+            "CALLER.BP",
+            "SUBROUTINE CALLER\nCALL EXTERNAL.ROUTINE\n",
+        )
+        built = self.build()
+        built["source_files"][0]["known_external_routines"] = ["EXTERNAL.ROUTINE"]
+        search_index.ingest_inventory(built, self.catalog)
+
+        call = next(row for row in self.edge_rows("calls") if "EXTERNAL.ROUTINE" in row[3])
+        assert call[6] == "known_external"
+        assert json.loads(call[7])["call_classification"] == "known_external"
+
+    def test_returning_is_not_confirmed_when_callee_has_no_verified_return(self):
+        self.write(
+            "CALLER.BP",
+            "SUBROUTINE CALLER\nCALL CALLEE(INPUT) RETURNING RESULT\n",
+        )
+        self.write("CALLEE.BP", "SUBROUTINE CALLEE(INPUT)\nCRT INPUT\n")
+        built = self.build()
+        search_index.ingest_inventory(built, self.catalog)
+
+        returning = [
+            row for row in self.edge_rows("returns_into")
+            if "CALL CALLEE" in row[3]
+        ]
+        assert len(returning) == 1
+        assert returning[0][5] == "inferred"
+        assert returning[0][6] == "inferred"
+        call = next(row for row in self.edge_rows("calls") if "CALL CALLEE" in row[3])
+        assert call[6] == "resolved"
+        assert json.loads(call[7])["call_classification"] == "resolved_local"
 
     def test_dependency_routes_are_registered_with_bounded_query_parameters(self):
         paths = main.app.openapi()["paths"]

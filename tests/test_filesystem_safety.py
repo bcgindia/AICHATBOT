@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 import inventory
 import search_index
+from api.core import config
 from api.core.filesystem_safety import (
     UnsafeWriteDestinationError,
     validate_write_destination,
@@ -57,6 +58,22 @@ class FilesystemWriteSafetyTests(unittest.TestCase):
                     path.stat().st_size,
                 ))
         return snapshot
+
+    def test_universe_account_path_resolves_existing_account_directory(self):
+        account_path = self.base / "configured-account"
+        account_path.mkdir()
+        with patch.dict(
+            os.environ,
+            {
+                "UNIVERSE_ACCOUNT_PATH": str(account_path),
+                "UNIVERSE_ACCOUNT": "configured-account",
+                "U2_ACCOUNT_ROOT": "",
+            },
+        ):
+            resolved = config.configured_account_root()
+            roots = config.source_roots()
+        self.assertEqual(resolved, account_path)
+        self.assertIn(account_path, roots)
 
     def test_rejects_sqlite_inventory_and_state_destinations_inside_account(self):
         destinations = (

@@ -140,28 +140,73 @@ def classify_source_file(path: Path, source: str | None = None) -> dict[str, str
 
 
 # Discover the UniBasic BP/.BP libraries that contain the source inventory to analyze.
-def find_source_directories(account_root: Path) -> list[Path]:
-    # Discover BP libraries and any directory ending in .BP without following links.
+def discover_source_directory_relationships(account_root: Path) -> dict[str, object]:
     account_root = account_root.resolve()
-    source_directories: list[Path] = []
-    walked, _ = walk_with_status(account_root)
+    walked, traversal_errors = walk_with_status(account_root)
+    source_directories: dict[str, Path] = {}
+    relationships: list[dict[str, object]] = []
+    unresolved: list[dict[str, object]] = []
+
     for current, directories, _ in walked:
         current_path = Path(current)
         directories[:] = sorted(
             name
             for name in directories
             if not (current_path / name).is_symlink()
+            and name.casefold() not in {".git", ".venv", "venv", "node_modules", "__pycache__"}
         )
         if current_path == account_root:
             continue
-        directory_name = current_path.name.casefold()
-        if directory_name == "bp" or directory_name.endswith(".bp"):
-            source_directories.append(current_path)
 
-    return sorted(
-        source_directories,
-        key=lambda path: path.relative_to(account_root).as_posix().casefold(),
-    )
+        directory_name = current_path.name
+        folded = directory_name.casefold()
+        if folded == "bp" or folded.endswith(".bp"):
+            resolved = current_path.resolve()
+            source_directories.setdefault(str(resolved), resolved)
+            relationships.append({
+                "discovery_directory": str(resolved),
+                "source_directory": str(resolved),
+                "relationship": "direct",
+                "status": "resolved",
+            })
+            continue
+
+        if folded.endswith(".o"):
+            candidate_name = directory_name[:-2]
+            candidate = current_path.with_name(candidate_name)
+            resolved_candidate = candidate.resolve(strict=False)
+            if resolved_candidate.is_dir():
+                resolved = resolved_candidate.resolve()
+                source_directories.setdefault(str(resolved), resolved)
+                relationships.append({
+                    "discovery_directory": str(current_path.resolve()),
+                    "source_directory": str(resolved),
+                    "relationship": ".O-to-source",
+                    "status": "resolved",
+                })
+            else:
+                unresolved.append({
+                    "discovery_directory": str(current_path.resolve()),
+                    "source_directory": str(resolved_candidate),
+                    "relationship": ".O-to-source",
+                    "status": "missing_or_inaccessible",
+                })
+
+    return {
+        "source_directories": [
+            source_directories[key]
+            for key in sorted(source_directories, key=str.casefold)
+        ],
+        "relationships": relationships,
+        "unresolved": unresolved,
+        "traversal_errors": traversal_errors,
+        "status": "partial" if traversal_errors or unresolved else "complete",
+    }
+
+
+def find_source_directories(account_root: Path) -> list[Path]:
+    discovery = discover_source_directory_relationships(account_root)
+    return list(discovery["source_directories"])
 
 
 # Enumerate each source file once, grouped under the closest matching library root.
@@ -504,33 +549,39 @@ def build_inventory(
     }
     roots = [root.resolve() for root in (source_roots or [account_root])]
     available: list[Path] = []
+    directory_discovery: dict[str, object] = {}
     root_status: dict[str, dict[str, Any]] = {}
     for root in roots:
         walked, traversal_errors = walk_with_status(root)
-        discovered = []
-        for current, directories, _ in walked:
-            current_path = Path(current)
-            if current_path == root:
-                continue
-            directory_name = current_path.name.casefold()
-            if directory_name == "bp" or directory_name.endswith(".bp"):
-                discovered.append(current_path)
-        discovered = sorted(
-            list(dict.fromkeys(discovered)),
-            key=lambda path: str(path).casefold(),
-        )
+        discovery = discover_source_directory_relationships(root)
+        discovered_paths = list(discovery["source_directories"])
+        discovered = [str(path) for path in discovered_paths]
+        discovery = {
+            **discovery,
+            "source_directories": discovered,
+        }
+        directory_discovery[str(root)] = discovery
         root_status[str(root)] = {
-            "status": "failed" if traversal_errors or not root.is_dir() else "complete",
+            "status": (
+                "failed"
+                if traversal_errors or not root.is_dir()
+                else "partial"
+                if discovery["status"] != "complete"
+                else "complete"
+            ),
             "discovered_libraries": len(discovered),
             "traversal_errors": traversal_errors,
+            "directory_discovery": discovery,
         }
-        available.extend(discovered)
+        available.extend(discovered_paths)
     available = sorted(
         list(dict.fromkeys(available)),
         key=lambda path: str(path).casefold(),
     )
     if not available:
-        raise FileNotFoundError("No BP or .BP source directory was found under the configured account root.")
+        raise FileNotFoundError(
+            "No eligible BP, .BP or resolved .O source directory was found under the configured source roots."
+        )
 
     discovered_entries: dict[str, tuple[Path, Path]] = {}
     for root in roots:
@@ -671,6 +722,7 @@ def build_inventory(
         "source_directories": [str(directory) for directory in available],
         "source_roots": [str(root) for root in roots],
         "root_status": root_status,
+        "directory_discovery": directory_discovery,
         "source_files": source_files,
         "program_count": len(programs),
         "file_count": len(file_names),

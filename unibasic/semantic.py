@@ -193,22 +193,8 @@ def analyze(parse_result: ParseResult) -> SemanticModel:
             },
         ))
 
-    file_handles: dict[str, tuple[str, str]] = {}
-    for statement in statements:
-        if (
-            statement.kind == "file_operation"
-            and statement.attributes.get("operation") == "OPEN"
-            and statement.attributes.get("syntax_valid", True)
-            and not _statement_errors(statement, parse_result.diagnostics)
-        ):
-            handle = str(statement.attributes.get("handle") or "").strip()
-            file_operand = str(statement.attributes.get("file") or "").strip()
-            literal = statement.attributes.get("file_literal")
-            if handle and file_operand:
-                if literal is not None:
-                    file_handles[handle.casefold()] = (str(literal), "direct")
-                else:
-                    file_handles[handle.casefold()] = (file_operand, "inferred")
+    file_handles: dict[str, set[str]] = {}
+    file_handle_status: dict[str, str] = {}
 
     for statement in statements:
         if statement.kind == "assignment_target":
@@ -255,6 +241,39 @@ def analyze(parse_result: ParseResult) -> SemanticModel:
             ))
             continue
 
+        if kind == "file_operation":
+            operation = str(attributes.get("operation") or "")
+            handle = str(attributes.get("handle") or "").strip()
+            if operation == "OPEN" and not errors:
+                file_operand = str(attributes.get("file") or "").strip()
+                literal = attributes.get("file_literal")
+                if handle and (literal is not None or file_operand):
+                    binding = str(literal) if literal is not None else file_operand
+                    key = handle.casefold()
+                    conditional = bool(
+                        attributes.get("clauses")
+                        or "THEN" in statement.raw.upper()
+                        or "ELSE" in statement.raw.upper()
+                    )
+                    if conditional:
+                        previous = file_handles.get(key, set())
+                        file_handles[key] = previous | {binding}
+                        file_handle_status[key] = (
+                            "ambiguous"
+                            if previous
+                            else ("direct" if literal is not None else "inferred")
+                        )
+                    else:
+                        file_handles[key] = {binding}
+                        file_handle_status[key] = "direct" if literal is not None else "inferred"
+            elif operation == "CLOSE" and handle:
+                attributes["resolved_candidates"] = sorted(
+                    file_handles.get(handle.casefold(), set()),
+                    key=str.casefold,
+                )
+                file_handles.pop(handle.casefold(), None)
+                file_handle_status.pop(handle.casefold(), None)
+
         if kind == "include":
             path = str(attributes.get("path") or "")
             model.includes.append(_fact(
@@ -299,10 +318,18 @@ def analyze(parse_result: ParseResult) -> SemanticModel:
             handle = str(attributes.get("handle") or "")
             resolved_file = operand
             status = "direct" if attributes.get("file_literal") else "inferred"
-            if not resolved_file and handle:
-                resolved = file_handles.get(handle.casefold())
-                if resolved:
-                    resolved_file, status = resolved
+            candidates: list[str] = []
+            if operation == "OPEN" and resolved_file:
+                candidates = [resolved_file]
+            elif attributes.get("resolved_candidates"):
+                candidates = list(attributes.get("resolved_candidates") or [])
+            elif handle:
+                candidates = sorted(file_handles.get(handle.casefold(), set()), key=str.casefold)
+                status = file_handle_status.get(handle.casefold(), "inferred")
+                if len(candidates) == 1:
+                    resolved_file = candidates[0]
+                else:
+                    resolved_file = ""
             model.operations.append(_fact(
                 operation.casefold(),
                 operation,
@@ -312,16 +339,21 @@ def analyze(parse_result: ParseResult) -> SemanticModel:
                 handle=handle or None,
                 key=attributes.get("key"),
                 dictionary=attributes.get("dictionary", False),
+                candidate_files=candidates,
+                resolution_status=("ambiguous" if len(candidates) > 1 else "resolved" if candidates else "unresolved"),
+                result_consumption=attributes.get("result_consumption"),
             ))
-            if resolved_file:
+            if resolved_file or candidates or handle:
                 model.files.append(_fact(
                     "file_access",
-                    resolved_file,
+                    resolved_file or (" / ".join(candidates) if candidates else ""),
                     statement,
-                    status,
+                    "inferred" if len(candidates) > 1 else status,
                     operation=operation,
                     handle=handle or None,
                     dictionary=attributes.get("dictionary", False),
+                    candidate_files=candidates,
+                    resolution_status=("ambiguous" if len(candidates) > 1 else "resolved" if candidates else "unresolved"),
                 ))
             selection = attributes.get("selection")
             if selection:

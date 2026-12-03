@@ -128,7 +128,10 @@ def record_index_error(
         raise SearchIndexError("Unable to record index file error.") from exc
 
 
-def get_dependency_analysis_status(path: Path | None = None) -> dict[str, Any]:
+def get_dependency_analysis_status(
+    path: Path | None = None,
+    configured_roots: list[Path] | None = None,
+) -> dict[str, Any]:
     try:
         with _database(path) as connection:
             _schema(connection)
@@ -144,7 +147,8 @@ def get_dependency_analysis_status(path: Path | None = None) -> dict[str, Any]:
                     "programs": [],
                 }
             root_status = json.loads(row["root_status_json"])
-            configured_roots = [Path(root).resolve() for root in root_status]
+            scope_roots = [Path(root).resolve() for root in root_status]
+            scope_mismatch = _root_scope_mismatch(connection, configured_roots)
             programs = []
             for record in connection.execute(
                 """
@@ -157,7 +161,7 @@ def get_dependency_analysis_status(path: Path | None = None) -> dict[str, Any]:
                 ORDER BY a.source_path
                 """
             ).fetchall():
-                if configured_roots:
+                if scope_roots:
                     try:
                         canonical_path = Path(record["canonical_path"]).resolve()
                     except (OSError, RuntimeError) as exc:
@@ -166,7 +170,7 @@ def get_dependency_analysis_status(path: Path | None = None) -> dict[str, Any]:
                         ) from exc
                     if not any(
                         canonical_path == root or canonical_path.is_relative_to(root)
-                        for root in configured_roots
+                        for root in scope_roots
                     ):
                         continue
                 analysis = json.loads(record["analysis_json"])
@@ -179,13 +183,18 @@ def get_dependency_analysis_status(path: Path | None = None) -> dict[str, Any]:
                     "diagnostics": analysis.get("diagnostics", []),
                 })
             return {
-                "status": row["status"],
+                "status": scope_mismatch["status"] if scope_mismatch else row["status"],
                 "run_id": row["run_id"],
                 "updated_at": row["updated_at"],
                 "root_status": root_status,
                 "program_count": row["program_count"],
                 "edge_count": row["edge_count"],
                 "programs": programs,
+                "scope_status": (
+                    "configuration_mismatch" if scope_mismatch
+                    else "current"
+                ),
+                "scope_mismatch": scope_mismatch,
             }
     except sqlite3.Error as exc:
         raise SearchIndexError("Unable to read dependency analysis status.") from exc
@@ -230,6 +239,38 @@ def _dependency_snapshot(connection: sqlite3.Connection):
     return nodes, edges
 
 
+def _root_scope_mismatch(
+    connection: sqlite3.Connection,
+    configured_roots: list[Path] | None,
+) -> dict[str, Any] | None:
+    if configured_roots is None:
+        return None
+    row = connection.execute(
+        "SELECT root_status_json FROM dependency_analysis_state WHERE id=1"
+    ).fetchone()
+    if not row:
+        return {
+            "status": "configuration_mismatch",
+            "configured_roots": [str(root.resolve()) for root in configured_roots],
+            "graph_roots": [],
+            "mismatched": True,
+        }
+    try:
+        recorded = json.loads(row["root_status_json"])
+    except (TypeError, json.JSONDecodeError):
+        recorded = {}
+    recorded_roots = {str(Path(root).resolve()) for root in recorded}
+    configured = {str(root.resolve()) for root in configured_roots}
+    if recorded_roots != configured:
+        return {
+            "status": "configuration_mismatch",
+            "configured_roots": sorted(configured),
+            "graph_roots": sorted(recorded_roots),
+            "mismatched": True,
+        }
+    return None
+
+
 def _find_program_nodes(nodes: dict[str, dict[str, Any]], name: str) -> list[str]:
     requested = _normalize_dependency_name(name)
     if not requested:
@@ -255,6 +296,7 @@ def get_program_dependency_graph(
     depth: int = 1,
     limit: int = 250,
     path: Path | None = None,
+    configured_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     if direction not in {"dependencies", "dependents"}:
         raise ValueError("Direction must be 'dependencies' or 'dependents'.")
@@ -263,6 +305,18 @@ def get_program_dependency_graph(
     try:
         with _database(path) as connection:
             _schema(connection)
+            scope_mismatch = _root_scope_mismatch(connection, configured_roots)
+            if scope_mismatch:
+                return {
+                    "status": "configuration_mismatch",
+                    "scope_mismatch": scope_mismatch,
+                    "program": None,
+                    "direction": direction,
+                    "depth": depth,
+                    "truncated": False,
+                    "nodes": [],
+                    "edges": [],
+                }
             nodes, edges = _dependency_snapshot(connection)
             matches = _find_program_nodes(nodes, program)
             if not matches:
@@ -331,12 +385,24 @@ def trace_dependency_workflow(
     max_depth: int = 10,
     limit: int = 50,
     path: Path | None = None,
+    configured_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     if max_depth < 1 or max_depth > 20 or limit < 1 or limit > 100:
         raise ValueError("Trace depth must be 1-20 and limit must be 1-100.")
     try:
         with _database(path) as connection:
             _schema(connection)
+            scope_mismatch = _root_scope_mismatch(connection, configured_roots)
+            if scope_mismatch:
+                return {
+                    "status": "configuration_mismatch",
+                    "scope_mismatch": scope_mismatch,
+                    "source": None,
+                    "target": None,
+                    "max_depth": max_depth,
+                    "truncated": False,
+                    "paths": [],
+                }
             nodes, edges = _dependency_snapshot(connection)
             sources = _find_program_nodes(nodes, source)
             targets = _find_program_nodes(nodes, target)
@@ -404,12 +470,22 @@ def trace_dependency_workflow(
 def get_dependency_cycles(
     limit: int = 100,
     path: Path | None = None,
+    configured_roots: list[Path] | None = None,
 ) -> dict[str, Any]:
     if limit < 1 or limit > 500:
         raise ValueError("Cycle result limit must be 1-500.")
     try:
         with _database(path) as connection:
             _schema(connection)
+            scope_mismatch = _root_scope_mismatch(connection, configured_roots)
+            if scope_mismatch:
+                return {
+                    "status": "configuration_mismatch",
+                    "scope_mismatch": scope_mismatch,
+                    "cycles": [],
+                    "count": 0,
+                    "truncated": False,
+                }
             nodes, edges = _dependency_snapshot(connection)
             programs = {
                 node_id for node_id, node in nodes.items()
@@ -888,6 +964,23 @@ def _schema(connection: sqlite3.Connection) -> None:
             line_text, source_path UNINDEXED, line_number UNINDEXED,
             tokenize='unicode61 remove_diacritics 2'
         );
+        CREATE TABLE IF NOT EXISTS phase4_generation_audit (
+            request_id TEXT PRIMARY KEY,
+            workflow TEXT NOT NULL,
+            status TEXT NOT NULL,
+            questionnaire_json TEXT NOT NULL,
+            candidate_list_json TEXT NOT NULL,
+            rejected_candidates_json TEXT NOT NULL,
+            generation_specification_json TEXT NOT NULL,
+            openai_status TEXT NOT NULL,
+            reuse_check_json TEXT NOT NULL,
+            preview_artifact_id TEXT,
+            generated_source_hash TEXT,
+            parser_status TEXT,
+            error_detail TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS source_files (
             canonical_identity TEXT PRIMARY KEY,
             canonical_path TEXT NOT NULL,
@@ -979,6 +1072,107 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
 
 
+def record_phase4_generation_audit(
+    request_id: str,
+    *,
+    workflow: str,
+    status: str,
+    questionnaire: dict[str, Any],
+    candidate_list: list[dict[str, Any]],
+    rejected_candidates: list[dict[str, Any]],
+    generation_specification: dict[str, Any],
+    openai_status: str,
+    reuse_check: dict[str, Any] | None = None,
+    preview_artifact_id: str | None = None,
+    generated_source_hash: str | None = None,
+    parser_status: str | None = None,
+    error_detail: str = "",
+    path: Path | None = None,
+) -> dict[str, Any]:
+    now = datetime.now(timezone.utc).isoformat()
+    try:
+        with _database(path) as connection:
+            _schema(connection)
+            connection.execute(
+                """
+                INSERT INTO phase4_generation_audit(
+                    request_id, workflow, status, questionnaire_json,
+                    candidate_list_json, rejected_candidates_json,
+                    generation_specification_json, openai_status,
+                    reuse_check_json, preview_artifact_id,
+                    generated_source_hash, parser_status, error_detail,
+                    created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(request_id) DO UPDATE SET
+                    workflow=excluded.workflow,
+                    status=excluded.status,
+                    questionnaire_json=excluded.questionnaire_json,
+                    candidate_list_json=excluded.candidate_list_json,
+                    rejected_candidates_json=excluded.rejected_candidates_json,
+                    generation_specification_json=excluded.generation_specification_json,
+                    openai_status=excluded.openai_status,
+                    reuse_check_json=excluded.reuse_check_json,
+                    preview_artifact_id=excluded.preview_artifact_id,
+                    generated_source_hash=excluded.generated_source_hash,
+                    parser_status=excluded.parser_status,
+                    error_detail=excluded.error_detail,
+                    updated_at=excluded.updated_at
+                """,
+                (
+                    request_id,
+                    workflow,
+                    status,
+                    _json(questionnaire),
+                    _json(candidate_list),
+                    _json(rejected_candidates),
+                    _json(generation_specification),
+                    openai_status,
+                    _json(reuse_check or {}),
+                    preview_artifact_id,
+                    generated_source_hash,
+                    parser_status,
+                    error_detail[:4000],
+                    now,
+                    now,
+                ),
+            )
+    except sqlite3.Error as exc:
+        raise SearchIndexError("Unable to persist Phase 4 generation audit.") from exc
+    return get_phase4_generation_audit(request_id, path)
+
+
+def get_phase4_generation_audit(
+    request_id: str,
+    path: Path | None = None,
+) -> dict[str, Any]:
+    try:
+        with _database(path) as connection:
+            _schema(connection)
+            row = connection.execute(
+                "SELECT * FROM phase4_generation_audit WHERE request_id=?",
+                (request_id,),
+            ).fetchone()
+            if not row:
+                raise KeyError(request_id)
+            audit = dict(row)
+            for field in (
+                "questionnaire_json",
+                "candidate_list_json",
+                "rejected_candidates_json",
+                "generation_specification_json",
+                "reuse_check_json",
+            ):
+                audit[field] = json.loads(audit[field])
+            audit["questionnaire"] = audit.pop("questionnaire_json")
+            audit["candidate_list"] = audit.pop("candidate_list_json")
+            audit["rejected_candidates"] = audit.pop("rejected_candidates_json")
+            audit["generation_specification"] = audit.pop("generation_specification_json")
+            audit["reuse_check"] = audit.pop("reuse_check_json")
+            return audit
+    except sqlite3.Error as exc:
+        raise SearchIndexError("Unable to read Phase 4 generation audit.") from exc
+
+
 # Build the searchable text blob used for FTS and exact matching across program metadata.
 def _update_dependency_analysis(
     connection: sqlite3.Connection,
@@ -1004,6 +1198,21 @@ def _update_dependency_analysis(
             (run_id, now, _json(root_status)),
         )
         return
+
+    unavailable_ids = {
+        str(item["canonical_identity"])
+        for item in inventory.get("source_files", [])
+        if isinstance(item, dict)
+        and item.get("canonical_identity")
+        and str(item.get("indexing_status", "")).casefold() in {"skipped", "error", "deleted"}
+    }
+    stale_ids = set(deleted_ids) | unavailable_ids
+    if stale_ids:
+        placeholders = ",".join("?" for _ in stale_ids)
+        connection.execute(
+            f"DELETE FROM dependency_program_analysis WHERE canonical_identity IN ({placeholders})",
+            tuple(stale_ids),
+        )
 
     program_records = [
         item for item in inventory.get("programs", [])
@@ -1108,6 +1317,20 @@ def _update_dependency_analysis(
             """
         ).fetchall()
     ]
+    inventory_sources = {
+        str(item.get("canonical_identity", "")): item
+        for item in inventory.get("source_files", [])
+        if isinstance(item, dict)
+    }
+    for source in source_files:
+        inventory_source = inventory_sources.get(str(source["canonical_identity"]), {})
+        for evidence_field in (
+            "known_external_routines",
+            "external_routines",
+            "external_calls",
+        ):
+            if evidence_field in inventory_source:
+                source[evidence_field] = inventory_source[evidence_field]
     configured_roots = [
         Path(root).resolve()
         for root in inventory.get("source_roots", [])
@@ -1876,10 +2099,24 @@ def ingest_inventory(
                     ),
                 )
             else:
+                incomplete_roots = any(
+                    not isinstance(status, dict) or status.get("status") != "complete"
+                    for status in root_status.values()
+                ) or not root_status
+                run_status = (
+                    "partial"
+                    if incomplete_roots or skipped_count or error_count
+                    else "completed"
+                )
+                dependency_state = connection.execute(
+                    "SELECT status FROM dependency_analysis_state WHERE id=1"
+                ).fetchone()
+                if dependency_state and str(dependency_state["status"]) in {"partial", "stale"}:
+                    run_status = "partial"
                 connection.execute(
                 """
                 UPDATE index_runs SET
-                    status='completed',
+                    status=?,
                     completed_at=?,
                     total_discovered=?,
                     total_programs=?,
@@ -1889,10 +2126,11 @@ def ingest_inventory(
                     deleted_files=?,
                     skipped_files=?,
                     error_files=?,
-                    message='Complete scan committed.'
+                    message=?
                 WHERE run_id=?
                 """,
                     (
+                    run_status,
                     datetime.now(timezone.utc).isoformat(),
                     len(source_files_by_identity),
                     len(programs),
@@ -1902,6 +2140,7 @@ def ingest_inventory(
                     deleted_count,
                     skipped_count,
                     error_count,
+                    "Complete scan committed." if run_status == "completed" else "Partial scan committed; source coverage was incomplete.",
                     run_id,
                 ),
             )
@@ -1924,6 +2163,17 @@ def ingest_inventory(
         logger.exception("Unable to update SQLite UniVerse source catalog")
         raise SearchIndexError("SQLite source catalog update failed.") from exc
 
+    with _database(path) as connection:
+        _schema(connection)
+        state = connection.execute(
+            "SELECT status FROM dependency_analysis_state WHERE id=1"
+        ).fetchone()
+    index_status = (
+        "cancelled" if cancelled
+        else "partial" if state and str(state["status"]) in {"partial", "stale"}
+        else "complete" if state and str(state["status"]) == "complete"
+        else "failed"
+    )
     return {
         "program_count": len(programs),
         "file_count": len(files),
@@ -1936,6 +2186,7 @@ def ingest_inventory(
         "skipped_files": skipped_count,
         "error_files": error_count,
         "cancelled": cancelled,
+        "index_status": index_status,
     }
 
 

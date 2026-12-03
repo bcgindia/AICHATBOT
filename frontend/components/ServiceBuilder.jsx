@@ -235,7 +235,7 @@ function ServiceBuilder({ builder }) {
                       <p>Source preview is truncated. Inspect the complete source before reuse or extension.</p>
                     )}
                   </div>
-                  {programResolution.status === 'review_required' && draftValidation?.status === 'valid' && (
+                  {['review_required', 'reuse'].includes(programResolution.status) && draftValidation?.status === 'valid' && (
                     <div className="candidate-generation-actions">
                       <button
                         className="generate-button"
@@ -270,16 +270,16 @@ function ServiceBuilder({ builder }) {
                         className="download-source-button"
                         type="button"
                         onClick={() => {
-                          const sourceBlob = new Blob([programResolution.source], { type: 'text/plain;charset=utf-8' });
-                          const sourceUrl = URL.createObjectURL(sourceBlob);
-                          const downloadLink = document.createElement('a');
-                          downloadLink.href = sourceUrl;
-                          downloadLink.download = `${programResolution.program_name || 'unibasic-program'}.txt`;
-                          downloadLink.click();
-                          window.setTimeout(() => URL.revokeObjectURL(sourceUrl), 1000);
+                          const artifactId = programResolution.preview_artifact?.artifact_id;
+                          if (artifactId) {
+                            const downloadLink = document.createElement('a');
+                            const apiBaseUrl = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8000';
+                            downloadLink.href = `${apiBaseUrl.replace(/\/$/, '')}/services/previews/${encodeURIComponent(artifactId)}/download`;
+                            downloadLink.click();
+                          }
                         }}
                       >
-                        Download UniBasic source (.txt)
+                        Download UniBasic source (.preview)
                       </button>
                       {programResolution.artifacts && (
                         <button

@@ -37,7 +37,7 @@ def lookup_record(request: RecordLookupRequest):
         logger.exception("UniVerse record lookup failed for file %s", request.universe_file)
         raise HTTPException(status_code=502, detail="UniVerse record lookup failed.") from exc
     except uopy.UOError as exc:
-        logger.exception("Unable to query the UniVerse DEMO account")
+        logger.exception("Unable to query the configured UniVerse account")
         raise HTTPException(status_code=503, detail="UniVerse record lookup is unavailable.") from exc
 
     record = result[3][0]

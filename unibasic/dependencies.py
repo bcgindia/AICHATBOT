@@ -40,6 +40,12 @@ def _normalize(value: object) -> str:
     return re.sub(r"[^A-Z0-9]", "", name.upper())
 
 
+def _exact_identity(value: object) -> str:
+    """Preserve UniVerse/punctuation distinctions for file and source identifiers."""
+    name = str(value or "").strip().strip('"\'')
+    return name.casefold()
+
+
 def _constant(value: object) -> str | None:
     text = str(value or "").strip()
     if len(text) >= 2 and text[0] in {"'", '"'} and text[-1] == text[0]:
@@ -59,6 +65,205 @@ def _fact_dict(fact) -> dict[str, Any]:
 def analyze_source(source: str, inventory_name: str = "") -> dict[str, Any]:
     parsed = parse_source(source)
     semantic = analyze(parsed)
+    dynamic_reaching: dict[tuple[int, int], dict[str, Any]] = {}
+    lineage_events: list[dict[str, Any]] = []
+    execute_facts: list[dict[str, Any]] = []
+
+    def merge_states(*states: dict[str, set[str]]) -> dict[str, set[str]]:
+        merged: dict[str, set[str]] = {}
+        keys = set().union(*(state.keys() for state in states)) if states else set()
+        for key in keys:
+            merged[key] = set().union(*(state.get(key, set()) for state in states))
+        return merged
+
+    def process_flow(
+        statements: list[Any],
+        state: dict[str, set[str]],
+        branch_scope: tuple[str, ...] = (),
+    ) -> dict[str, set[str]]:
+        current = {key: set(values) for key, values in state.items()}
+        for statement in statements:
+            if statement.kind == "assignment":
+                target = str(statement.attributes.get("target") or "")
+                key = _normalize(target)
+                constant = _constant(statement.attributes.get("value"))
+                raw_value = str(statement.attributes.get("value") or "")
+                if constant is None and ":" in raw_value:
+                    pieces = [
+                        piece.strip().strip("\"'")
+                        for piece in raw_value.split(":")
+                        if piece.strip()
+                    ]
+                    substituted = []
+                    unresolved_variables = []
+                    for piece in pieces:
+                        piece_key = _normalize(piece)
+                        reaching = sorted(current.get(piece_key, set()), key=str.casefold)
+                        if len(reaching) == 1:
+                            substituted.append(reaching[0])
+                        elif piece.startswith('"') or piece.startswith("'"):
+                            substituted.append(piece.strip("\"'"))
+                        else:
+                            unresolved_variables.append(piece)
+                    constant = "".join(substituted) if substituted and not unresolved_variables else None
+                if key:
+                    current[key] = {constant} if constant else set()
+                lineage_events.append({
+                    "kind": "assignment",
+                    "target": target,
+                    "value": str(statement.attributes.get("value") or ""),
+                    "constant": constant,
+                    "line": statement.location.line,
+                    "branch_scope": list(branch_scope),
+                    "reaching_values": sorted(current.get(key, set()), key=str.casefold),
+                })
+            elif statement.kind == "equate":
+                key = _normalize(statement.attributes.get("name"))
+                constant = _constant(statement.attributes.get("value"))
+                if key and constant:
+                    current[key] = {constant}
+                lineage_events.append({
+                    "kind": "equate",
+                    "target": str(statement.attributes.get("name") or ""),
+                    "value": str(statement.attributes.get("value") or ""),
+                    "constant": constant,
+                    "line": statement.location.line,
+                    "branch_scope": list(branch_scope),
+                    "reaching_values": sorted(current.get(key, set()), key=str.casefold),
+                })
+            elif statement.kind == "call":
+                if statement.attributes.get("dynamic"):
+                    target = str(statement.attributes.get("target") or "").lstrip("@")
+                    key = _normalize(target)
+                    values = sorted(current.get(key, set()), key=str.casefold)
+                    dynamic_reaching[(statement.location.line, statement.location.column)] = {
+                        "reaching_values": values,
+                        "resolution_status": (
+                            "resolved" if len(values) == 1
+                            else "ambiguous" if len(values) > 1
+                            else "unresolved"
+                        ),
+                    }
+                lineage_events.append({
+                    "kind": "call",
+                    "target": str(statement.attributes.get("target") or ""),
+                    "arguments": list(statement.attributes.get("arguments") or []),
+                    "returning": statement.attributes.get("returning"),
+                    "dynamic": bool(statement.attributes.get("dynamic")),
+                    "line": statement.location.line,
+                    "branch_scope": list(branch_scope),
+                })
+            elif statement.kind == "command" and str(statement.attributes.get("command") or "").upper() == "EXECUTE":
+                operands = str(statement.attributes.get("operands") or "")
+                identifiers = re.findall(r"[A-Za-z][A-Za-z0-9_.-]*", operands)
+                substitutions = {}
+                unresolved = []
+                for identifier in identifiers:
+                    key = _normalize(identifier)
+                    values = sorted(current.get(key, set()), key=str.casefold)
+                    if len(values) == 1:
+                        substitutions[identifier] = values[0]
+                    elif len(values) > 1:
+                        unresolved.append({
+                            "variable": identifier,
+                            "possible_values": values,
+                            "status": "ambiguous",
+                        })
+                    elif identifier.upper() not in {"SELECT", "SSELECT", "WITH", "AND", "OR"}:
+                        unresolved.append({
+                            "variable": identifier,
+                            "possible_values": [],
+                            "status": "unresolved",
+                        })
+                execute_facts.append({
+                    "kind": "execute",
+                    "target": operands,
+                    "constructed_from_current_state": bool(substitutions),
+                    "result_list": (
+                        next(
+                            (
+                                str(item.attributes.get("target") or "")
+                                for item in statements
+                                if item.location.line > statement.location.line
+                                and item.location.line <= statement.location.line + 20
+                                and item.raw.upper().startswith("TO ")
+                            ),
+                            None,
+                        )
+                    ),
+                    "execution_outcome": "unresolved",
+                    "selection_kind": (
+                        "select"
+                        if re.search(r"\b(?:S?SELECT)\b", operands, re.IGNORECASE)
+                        else "unresolved"
+                    ),
+                    "substitutions": substitutions,
+                    "unresolved": unresolved,
+                    "status": (
+                        "executed_with_ambiguity" if unresolved
+                        else "executed"
+                    ),
+                    "selection": bool(re.search(r"\b(?:S?SELECT)\b", operands, re.IGNORECASE)),
+                    "line": statement.location.line,
+                    "branch_scope": list(branch_scope),
+                })
+                lineage_events.append({
+                    "kind": "execute",
+                    "target": operands,
+                    "line": statement.location.line,
+                    "branch_scope": list(branch_scope),
+                })
+            if statement.kind in {"if", "loop", "for", "case", "case_branch", "while", "until"}:
+                child_state = {key: set(values) for key, values in current.items()}
+                child_result = process_flow(
+                    statement.children,
+                    child_state,
+                    (*branch_scope, f"{statement.kind}:{statement.location.line}:primary"),
+                )
+                alternate_result = (
+                    process_flow(
+                        statement.alternate,
+                        {key: set(values) for key, values in current.items()},
+                        (*branch_scope, f"{statement.kind}:{statement.location.line}:alternate"),
+                    )
+                    if statement.alternate
+                    else {key: set(values) for key, values in current.items()}
+                )
+                current = merge_states(child_result, alternate_result)
+        return current
+
+    process_flow(list(parsed.program.body), {})
+    statements = list(_walk(parsed.program.body))
+    for fact in execute_facts:
+        line = int(fact["line"])
+        following = [
+            statement
+            for statement in statements
+            if statement.location.line > line
+            and statement.location.line <= line + 100
+        ]
+        fact["readnext_consumed"] = any(
+            re.search(r"\bREADNEXT\b", statement.raw, re.IGNORECASE)
+            for statement in following
+        )
+        fact["record_read_consumed"] = any(
+            re.search(r"\bREAD(?:U|V|VU|L)?\b", statement.raw, re.IGNORECASE)
+            for statement in following
+        )
+        fact["result_status"] = (
+            "captured_and_consumed"
+            if fact["readnext_consumed"] or fact["record_read_consumed"]
+            else "captured_execution_unconsumed"
+            if fact["result_list"]
+            else "outcome_unresolved"
+        )
+    for fact in semantic.calls:
+        if fact.kind == "call" and fact.details.get("dynamic"):
+            location = (fact.location.line, fact.location.column)
+            fact.details.update(dynamic_reaching.get(location, {
+                "reaching_values": [],
+                "resolution_status": "unresolved",
+            }))
     assignments = []
     control_flow = []
     for statement in _walk(parsed.program.body):
@@ -99,6 +304,8 @@ def analyze_source(source: str, inventory_name: str = "") -> dict[str, Any]:
             if token.kind == "label"
         }, key=str.casefold),
         "assignments": assignments,
+        "lineage_events": lineage_events,
+        "execute_facts": execute_facts,
         "control_flow": control_flow,
         "facts": {
             group: [_fact_dict(fact) for fact in getattr(semantic, group)]
@@ -186,6 +393,8 @@ def build_dependency_graph(
         aliases = {
             _normalize(name),
             _normalize(source.get("canonical_path", "")),
+            _exact_identity(name),
+            _exact_identity(source.get("canonical_path", "")),
         }
         for alias in aliases:
             if alias:
@@ -289,7 +498,11 @@ def build_dependency_graph(
             dynamic_resolution = None
             if dynamic:
                 variable = _normalize(target_name.lstrip("@"))
-                values = constants.get(variable, set())
+                values = set(details.get("reaching_values") or [])
+                if not values:
+                    # Compatibility fallback for older persisted analyses: never scan
+                    # assignments from the whole program.
+                    values = set()
                 if len(values) == 1:
                     resolved_name = next(iter(values))
                     confidence = "inferred"
@@ -327,6 +540,9 @@ def build_dependency_graph(
                         "dynamic": dynamic,
                         "arguments": details.get("arguments", []),
                         "returning": details.get("returning"),
+                        "call_classification": (
+                            "resolved_dynamic" if dynamic else "resolved_local"
+                        ),
                     },
                 )
                 target_analysis = programs_by_identity[target_identity]["analysis"]
@@ -348,6 +564,13 @@ def build_dependency_graph(
                         "position": position,
                         "callee_identity": target_identity,
                         "callee_parameter": parameter_name,
+                        "argument_source": str(argument),
+                        "reaching_assignment_evidence": [
+                            item
+                            for item in analysis.get("assignments", [])
+                            if str(item.get("target") or "").strip().casefold()
+                            == str(argument).strip().casefold()
+                        ],
                     })
                     add_node(parameter_id, "parameter", parameter_name, {
                         "program_identity": target_identity,
@@ -371,6 +594,12 @@ def build_dependency_graph(
                         "callee_parameter": parameter_name,
                         "callee_parameter_usage": usage,
                         "direction_limit": "Parameter direction is inferred from observed reads and writes.",
+                        "argument_lineage": [
+                            item
+                            for item in analysis.get("assignments", [])
+                            if str(item.get("target") or "").strip().casefold()
+                            == str(argument).strip().casefold()
+                        ],
                     }
                     if usage in {"read", "read_write"}:
                         append_edge(
@@ -398,6 +627,12 @@ def build_dependency_graph(
                         )
                 returning = details.get("returning")
                 if returning:
+                    target_analysis = programs_by_identity[target_identity]["analysis"]
+                    target_outputs = target_analysis.get("facts", {}).get("outputs", [])
+                    verified_return = any(
+                        item.get("kind") in {"return_value", "assigned_parameter"}
+                        for item in target_outputs
+                    )
                     returning_id = f"variable:{identity}:{_normalize(returning)}"
                     add_node(returning_id, "variable", str(returning), {
                         "program_identity": identity,
@@ -409,18 +644,40 @@ def build_dependency_graph(
                         analysis_row,
                         str(fact.get("evidence", "")),
                         location,
-                        "direct",
-                        "source_evidence",
-                        {"returning_variable": returning},
+                        "direct" if verified_return else "inferred",
+                        "source_evidence" if verified_return else "inferred",
+                        {
+                            "returning_variable": returning,
+                            "callee_return_verified": verified_return,
+                        },
                     )
             else:
                 resolution = dynamic_resolution or (
                     "ambiguous" if len(candidates) > 1 else "unresolved"
                 )
+                known_external = False
+                for source in sources_by_identity.values():
+                    evidence_names = (
+                        source.get("known_external_routines"),
+                        source.get("external_routines"),
+                        source.get("external_calls"),
+                    )
+                    for evidence in evidence_names:
+                        if isinstance(evidence, (list, tuple, set)):
+                            known_external = known_external or any(
+                                _normalize(item) == _normalize(target_name)
+                                for item in evidence
+                            )
+                        elif isinstance(evidence, str):
+                            known_external = known_external or (
+                                _normalize(evidence) == _normalize(target_name)
+                            )
+                if not dynamic and known_external:
+                    resolution = "known_external"
                 target_id = (
                     f"unresolved:{identity}:call:{location['line']}:{location['column']}"
                 )
-                add_node(target_id, "unresolved_target", target_name, {
+                add_node(target_id, "known_external_routine" if known_external else "unresolved_target", target_name, {
                     "candidate_identities": sorted(candidates),
                     "dynamic": dynamic,
                     "resolution_status": resolution,
@@ -440,13 +697,40 @@ def build_dependency_graph(
                         "dynamic": dynamic,
                         "arguments": details.get("arguments", []),
                         "returning": details.get("returning"),
+                        "call_classification": (
+                            "known_external" if resolution == "known_external"
+                            else "ambiguous_local" if resolution == "ambiguous"
+                            else "unknown_unresolved"
+                        ),
                     },
                 )
 
         for fact in facts.get("includes", []):
             target_name = str(fact.get("value") or "")
-            candidates = source_file_aliases.get(_normalize(target_name), set())
             location = _location(fact)
+            candidates: set[str] = set()
+            containing = sources_by_identity.get(identity, {})
+            containing_path = str(containing.get("canonical_path", "")).replace("\\", "/")
+            containing_library = containing_path.rsplit("/", 1)[0].casefold() if containing_path else ""
+
+            target_text = target_name.strip().strip('"\'').replace("\\", "/")
+            for source_identity, source in sources_by_identity.items():
+                if str(source.get("file_type", "")).casefold() not in {"include", "configuration"}:
+                    continue
+                canonical_path = str(source.get("canonical_path", "")).replace("\\", "/")
+                relative_path = str(source.get("relative_source_path", "")).replace("\\", "/")
+                source_library = canonical_path.rsplit("/", 1)[0].casefold() if canonical_path else ""
+                if containing_library and source_library == containing_library:
+                    if _exact_identity(canonical_path.rsplit("/", 1)[-1]) == _exact_identity(target_text):
+                        candidates.add(source_identity)
+                    elif _exact_identity(relative_path) == _exact_identity(target_text):
+                        candidates.add(source_identity)
+            if not candidates:
+                exact_candidates = source_file_aliases.get(_exact_identity(target_text), set())
+                if len(exact_candidates) == 1:
+                    candidates = exact_candidates
+                elif len(exact_candidates) > 1:
+                    candidates = exact_candidates
             if len(candidates) == 1:
                 target_identity = next(iter(candidates))
                 source = sources_by_identity[target_identity]
@@ -482,26 +766,78 @@ def build_dependency_graph(
             file_name = str(fact.get("value") or "")
             if not file_name:
                 continue
-            file_id = f"universe_file:{_normalize(file_name)}"
-            add_node(file_id, "universe_file", file_name, {
-                "existence": "not verified by source analysis",
-            })
+            exact_file_name = file_name.strip().strip('"\'')
             details = fact.get("details", {})
-            append_edge(
-                program_id,
-                file_id,
-                "accesses_file",
-                analysis_row,
-                str(fact.get("evidence", "")),
-                _location(fact),
-                str(fact.get("status", "direct")),
-                "source_reference",
-                {
-                    "operation": details.get("operation"),
+            candidates = list(details.get("candidate_files") or [])
+            resolution_status = str(details.get("resolution_status") or "")
+            if len(candidates) == 1:
+                exact_file_name = candidates[0].strip().strip('"\'')
+                file_id = f"universe_file:{exact_file_name.casefold()}"
+                add_node(file_id, "universe_file", exact_file_name, {
+                    "existence": "not verified by source analysis",
+                })
+                append_edge(
+                    program_id,
+                    file_id,
+                    "accesses_file",
+                    analysis_row,
+                    str(fact.get("evidence", "")),
+                    _location(fact),
+                    str(fact.get("status", "direct")),
+                    "source_reference",
+                    {
+                        "operation": details.get("operation"),
+                        "handle": details.get("handle"),
+                        "dictionary": details.get("dictionary", False),
+                    },
+                )
+            elif len(candidates) > 1:
+                location = _location(fact)
+                file_id = (
+                    f"unresolved:{identity}:file:{location['line']}:{location['column']}"
+                )
+                add_node(file_id, "unresolved_file", exact_file_name or "ambiguous handle", {
+                    "candidate_files": candidates,
+                    "resolution_status": "ambiguous",
+                })
+                append_edge(
+                    program_id,
+                    file_id,
+                    "accesses_file",
+                    analysis_row,
+                    str(fact.get("evidence", "")),
+                    location,
+                    "inferred",
+                    "ambiguous",
+                    {
+                        "operation": details.get("operation"),
+                        "handle": details.get("handle"),
+                        "candidate_files": candidates,
+                    },
+                )
+            elif details.get("handle"):
+                location = _location(fact)
+                file_id = (
+                    f"unresolved:{identity}:file:{location['line']}:{location['column']}"
+                )
+                add_node(file_id, "unresolved_file", str(details.get("handle")), {
                     "handle": details.get("handle"),
-                    "dictionary": details.get("dictionary", False),
-                },
-            )
+                    "resolution_status": "unresolved",
+                })
+                append_edge(
+                    program_id,
+                    file_id,
+                    "accesses_file",
+                    analysis_row,
+                    str(fact.get("evidence", "")),
+                    location,
+                    "unresolved",
+                    "unresolved",
+                    {
+                        "operation": details.get("operation"),
+                        "handle": details.get("handle"),
+                    },
+                )
 
         for fact in facts.get("selections", []):
             location = _location(fact)

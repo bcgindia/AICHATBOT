@@ -55,8 +55,8 @@ directory. If the backend terminal is there already, first run `cd ..`.
 
 ## Existing UniBasic service lookup and generation
 
-Selecting **Find or generate UniBasic program** searches the configured account's
-`BP` and `.BP` directories under `C:\U2ACCOUNT`. Discovery compares source-visible
+Selecting **Find or generate UniBasic program** searches the configured account and
+configured U2 source roots. Discovery compares source-visible
 UniBasic SELECT logic, inputs, outputs, and partial overlaps. The comparison
 report includes inspected candidate source, recommendations, dependencies,
 possible side effects, and direct callers. Static analysis does not prove

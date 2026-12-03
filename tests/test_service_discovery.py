@@ -1,5 +1,6 @@
 # Tests catalog discovery and service lookup with mocked UniVerse metadata.
 from contextlib import contextmanager
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -8,6 +9,7 @@ from unittest.mock import patch
 from fastapi import HTTPException
 
 import main
+import search_index
 from api.services import catalog as catalog_service
 from api.services import intelligence as intelligence_service
 from api.services import service_programs
@@ -26,6 +28,13 @@ class ServiceDiscoveryTests(unittest.TestCase):
         for account_root_patch in self.account_root_patches:
             account_root_patch.start()
             self.addCleanup(account_root_patch.stop)
+        source_roots_patch = patch.object(
+            service_programs,
+            "source_roots",
+            lambda: [self.account_root],
+        )
+        source_roots_patch.start()
+        self.addCleanup(source_roots_patch.stop)
         self.addCleanup(self.temporary_directory.cleanup)
 
     # Write a UniBasic fixture into a chosen test library.
@@ -33,6 +42,231 @@ class ServiceDiscoveryTests(unittest.TestCase):
         library_path = self.account_root / library
         library_path.mkdir(parents=True, exist_ok=True)
         (library_path / name).write_text(source, encoding="utf-8")
+
+    def test_generic_directory_discovery_supports_bp_dot_bp_dot_o_and_case(self):
+        self.write_source("ONE.PROGRAM", "SUBROUTINE ONE.PROGRAM\nRETURN\n", "BP")
+        self.write_source("TWO.PROGRAM", "SUBROUTINE TWO.PROGRAM\nRETURN\n", "AAA.BP")
+        source_three = self.account_root / "THREE.BP"
+        source_three.mkdir()
+        (source_three / "THREE.PROGRAM").write_text(
+            "SUBROUTINE THREE.PROGRAM\nRETURN\n",
+            encoding="utf-8",
+        )
+        (self.account_root / "THREE.bp.O").mkdir()
+        (self.account_root / "ZB").mkdir()
+        (self.account_root / "ZB.O").mkdir()
+
+        discovery = main.code_inventory.discover_source_directory_relationships(
+            self.account_root
+        )
+        source_paths = {
+            str(path).casefold()
+            for path in discovery["source_directories"]
+        }
+
+        self.assertIn(str((self.account_root / "BP").resolve()).casefold(), source_paths)
+        self.assertIn(str((self.account_root / "AAA.BP").resolve()).casefold(), source_paths)
+        self.assertIn(str(source_three.resolve()).casefold(), source_paths)
+        self.assertIn(str((self.account_root / "ZB").resolve()).casefold(), source_paths)
+
+    def test_dot_o_missing_source_is_reported_unresolved(self):
+        missing_object = self.account_root / "MISSING.BP.O"
+        missing_object.mkdir()
+        discovery = main.code_inventory.discover_source_directory_relationships(
+            self.account_root
+        )
+        unresolved = [
+            item["discovery_directory"]
+            for item in discovery["unresolved"]
+            if item["discovery_directory"].casefold().endswith("missing.bp.o")
+        ]
+        self.assertTrue(unresolved)
+
+    def test_semantic_lineage_tracks_alias_assignment_and_branches(self):
+        source = (
+            "SUBROUTINE DYNAMIC.LINEAGE(CUST.ID)\n"
+            "CUSTOMER.ID = CUST.ID\n"
+            "CID = CUSTOMER.ID\n"
+            "IF FLAG THEN\n"
+            "CID = FIRST.VALUE\n"
+            "END ELSE\n"
+            "CID = SECOND.VALUE\n"
+            "END\n"
+            "RETURN\n"
+        )
+        lineage = service_programs._semantic_source_lineage(source)
+        aliases = lineage["aliases"]
+        self.assertIn("CUSTID", aliases)
+        self.assertIn("CUSTOMERID", aliases)
+        self.assertIn("CID", aliases)
+        self.assertTrue(
+            any(item["target"] == "CUSTOMER.ID" for item in lineage["assignments"])
+        )
+
+    def test_output_lineage_distinguishes_assignment_and_final_response(self):
+        source = (
+            "SUBROUTINE RESPONSE.LINEAGE(RESPONSE)\n"
+            "REC.VALUE = REC<1>\n"
+            "OUT.VALUE = REC.VALUE\n"
+            "RESPONSE = '{\"data\":\"' : OUT.VALUE : '\"}'\n"
+            "RETURN\n"
+        )
+        lineage = service_programs._semantic_source_lineage(source)
+        self.assertTrue(lineage["response_lineage"])
+        self.assertEqual(lineage["response_lineage"][0]["status"], "assigned_to_response")
+
+    def test_dynamic_logical_file_discovery_supports_different_names_and_handles(self):
+        lineage = service_programs._semantic_source_lineage(
+            'SUBROUTINE GENERIC.CANDIDATE\n'
+            'OPEN "ANY.CONFIG" TO LOCAL.HANDLE\n'
+            'READ RECORD FROM LOCAL.HANDLE, ID\n'
+        )
+        file_operations = lineage["file_operations"]
+        self.assertTrue(any(item["value"] == "ANY.CONFIG" for item in file_operations))
+        self.assertTrue(any(item["operation"] == "OPEN" for item in file_operations))
+        self.assertTrue(any(item["operation"] == "READ" for item in file_operations))
+
+    def test_dynamic_execute_ambiguity_is_distinct_from_static_selection(self):
+        lineage = service_programs._semantic_source_lineage(
+            'SUBROUTINE GENERIC.EXECUTE\n'
+            'FIELD.VALUE = "A"\n'
+            'CMD = "SELECT ANY.FILE WITH FIELD.VALUE = ":FIELD.VALUE\n'
+            'EXECUTE CMD\n'
+        )
+        self.assertTrue(lineage["execute_facts"])
+        execution = lineage["execute_facts"][0]
+        self.assertIn(execution["status"], {"executed", "executed_with_ambiguity"})
+        self.assertFalse(lineage["selections"])
+
+    def test_live_dictionary_lineage_reports_attribute_without_hardcoding_names(self):
+        fake_fields = {
+            "customer.id": {
+                "name": "CUSTOMER_ID",
+                "attribute": 0,
+                "type": "D",
+                "conversion_code": "",
+            },
+        }
+        @contextmanager
+        def fake_session():
+            yield object()
+
+        with (
+            patch.object(service_programs, "universe_session", fake_session),
+            patch.object(service_programs, "_require_file", return_value="CUSTOMER"),
+            patch.object(service_programs, "_read_dictionary_fields", return_value=fake_fields),
+        ):
+            lineage = service_programs._live_dictionary_lineage(
+                "CUSTOMER",
+                ["CUSTOMER.ID"],
+            )
+        self.assertEqual(lineage["status"], "verified")
+        self.assertEqual(lineage["fields"]["CUSTOMER.ID"]["attribute"], 0)
+
+    def test_response_volume_and_format_change_evidence_without_hardcoded_names(self):
+        metadata = {
+            "opened_files": ["CUSTOMER"],
+            "input_parameters": ["CUST.ID"],
+            "output_fields": {"NAME"},
+            "selection_statements": ["SELECT CUSTOMER WITH CUST.ID = CUST.ID"],
+            "side_effects": [],
+            "called_programs": [],
+        }
+        source = "SUBROUTINE TEST.CANDIDATE(CUST.ID)\nOPEN CUSTOMER TO F\nREADNEXT REC FROM F ELSE RETURN\nRESPONSE = NAME\n"
+        single = service_programs._eight_input_evidence(
+            self.request(response_format="Single JSON object", expected_record_volume="Small"),
+            metadata,
+            source,
+            True,
+        )
+        array = service_programs._eight_input_evidence(
+            self.request(response_format="JSON array", expected_record_volume="Large"),
+            metadata,
+            source,
+            True,
+        )
+        self.assertTrue(single["response_format"]["provided"])
+        self.assertTrue(array["response_format"]["provided"])
+        self.assertTrue(single["response_format"]["matched"])
+        self.assertTrue(array["expected_record_volume"]["matched"])
+
+    def test_selected_lineage_and_dependency_limitations_are_preserved_in_preview(self):
+        source = (
+            "SUBROUTINE DEPENDENT.PROGRAM(CUST.ID, RESPONSE)\n"
+            "CALL CUSTOMER.CALLEE(CUST.ID)\n"
+            "RETURN\n"
+        )
+        lineage = service_programs._semantic_source_lineage(source)
+        called = [item for item in lineage["calls"] if item["kind"] == "call"]
+        self.assertTrue(called)
+        self.assertEqual(called[0]["target"], "CUSTOMER.CALLEE")
+        self.assertEqual(called[0]["arguments"], ["CUST.ID"])
+
+    def test_readonly_u2_helper_reports_missing_configuration_without_mutation(self):
+        with patch.dict("os.environ", {}, clear=True):
+            result = service_programs.verify_readonly_u2_context(["ANY.FILE"])
+        self.assertFalse(result["connected"])
+        self.assertFalse(result["account_configured"])
+        self.assertEqual(result["mutation_operations_attempted"], [])
+
+    def test_dynamic_mvis_context_is_reported_unavailable_without_hardcoded_evidence(self):
+        context = service_programs.read_limited_mvis_mapping_context(
+            "UNKNOWN.FILE",
+            ["UNKNOWN.INPUT"],
+            ["UNKNOWN_OUTPUT"],
+            candidate_source="SUBROUTINE UNKNOWN\nOPEN UNKNOWN.FILE TO F\n",
+        )
+        self.assertIn(context["status"], {"unavailable", "found_partial"})
+        self.assertTrue(context["mapping_identity"] is None or isinstance(context["mapping_identity"], list))
+
+    def test_live_source_lineage_reports_actual_file_read_select_and_response_operations(self):
+        lineage = service_programs._semantic_source_lineage(
+            'SUBROUTINE LIVE.SOURCE(CUST.ID, SELECT.DATE, RESPONSE)\n'
+            'OPEN "CUSTOMER" TO CUSTOMER.FILE\n'
+            'SELECT CUSTOMER WITH CUST.ID = CUST.ID AND SELECT.DATE = SELECT.DATE\n'
+            'READ CUSTOMER.REC FROM CUSTOMER.FILE, CUST.ID ELSE RETURN\n'
+            'NAME = CUSTOMER.REC<1>\n'
+            'RESPONSE = NAME\n'
+        )
+        operations = [
+            item["operation"]
+            for item in lineage["business_operations"]
+            if item["kind"] == "file_operation"
+        ]
+        self.assertIn("OPEN", operations)
+        self.assertIn("READ", operations)
+        selections = [
+            item for item in lineage["business_operations"]
+            if item["kind"] == "selection"
+        ]
+        self.assertTrue(selections)
+        self.assertTrue(lineage["response_lineage"])
+
+    def test_static_selection_adapter_changes_actual_selection_predicate(self):
+        source = (
+            "SUBROUTINE TEST.SELECT(CUST.ID, SELECT.DATE)\n"
+            "OPEN CUSTOMER TO F\n"
+            "SELECT CUSTOMER WITH STATUS = \"A\"\n"
+            "RETURN\n"
+        )
+        adapted, report = service_programs._adapt_static_selection(
+            source,
+            "CUSTOMER",
+            "SELECT CUSTOMER WITH CUST.ID = CUST.ID AND SELECT.DATE = SELECT.DATE",
+        )
+        self.assertEqual(report["status"], "implemented")
+        self.assertIn("SELECT CUSTOMER WITH CUST.ID = CUST.ID", adapted)
+        self.assertIn("AND SELECT.DATE = SELECT.DATE", adapted)
+        self.assertNotIn('STATUS = "A"', adapted)
+
+    def test_rejection_validation_reports_unknown_candidate_identity(self):
+        validation = service_programs._validate_rejection_inventory(
+            {"unknown-canonical"},
+            {"BP/UNKNOWN"},
+            [{"canonical_identity": "known-canonical", "display_name": "BP/KNOWN"}],
+        )
+        self.assertEqual(validation["status"], "invalid")
+        self.assertIn("unknown-canonical", validation["unknown"])
 
     # Build a valid service request with convenient per-test overrides.
     @staticmethod
@@ -98,6 +332,204 @@ class ServiceDiscoveryTests(unittest.TestCase):
         )
 
     # Match exact business logic without requiring a declared endpoint path.
+    def test_preview_artifact_persists_outside_source_and_retrieves_exact_source(self):
+        source = "SUBROUTINE PREVIEW.TEST(RESPONSE)\nRETURN\n"
+        artifact = service_programs.persist_preview_artifact(
+            source,
+            "PREVIEW.TEST",
+            {"workflow": "test", "candidate_identity": "test-id"},
+        )
+        retrieved = service_programs.get_preview_artifact(artifact["artifact_id"])
+
+        self.assertEqual(retrieved["source"], source)
+        self.assertEqual(retrieved["filename"], "PREVIEW.TEST.preview")
+        self.assertTrue(retrieved["source"])
+        preview_path = service_programs._preview_directory()
+        self.assertFalse(preview_path.is_relative_to(self.account_root))
+
+    def test_eight_input_evidence_includes_weights_for_every_input(self):
+        evidence = service_programs._eight_input_evidence(
+            self.request(
+                response_format="JSON array",
+                expected_record_volume="Large",
+                data_access_intent="Read-only",
+            ),
+            {
+                "opened_files": ["CUSTOMER"],
+                "input_parameters": ["CUST.ID"],
+                "output_fields": {"NAME"},
+                "selection_statements": ["SELECT CUSTOMER WITH CUST.ID = CUST.ID"],
+                "side_effects": [],
+                "called_programs": [],
+            },
+            "SUBROUTINE TEST(CUST.ID)\nOPEN CUSTOMER TO F\nSELECT CUSTOMER WITH CUST.ID = CUST.ID\nRETURN\n",
+            True,
+        )
+        breakdown = evidence["eight_input_score"]["weight_breakdown"]
+        self.assertEqual(
+            set(breakdown),
+            {
+                "universe_file",
+                "http_method",
+                "input_parameters",
+                "selection_logic",
+                "required_output_fields",
+                "response_format",
+                "expected_record_volume",
+                "data_access_intent",
+            },
+        )
+
+    def test_candidate_evidence_and_content_hash_are_source_provenance(self):
+        self.write_source(
+            "CUSTOMER.PAGE",
+            """      SUBROUTINE CUSTOMER.PAGE(CUST.ID)
+      OPEN CUSTOMER TO F
+      READ REC FROM F, CUST.ID
+      NAME = REC<1>
+      RETURN
+""",
+        )
+
+        result = main._resolve_existing_service_program(
+            self.request(
+                response_format="JSON array",
+                expected_record_volume="Large result set",
+            )
+        )
+
+        candidate = result["programs"][0]
+        self.assertIn("canonical_identity", candidate)
+        self.assertIn("content_hash", candidate)
+        self.assertIn("evidence", candidate)
+        self.assertIn("response_format", candidate["evidence"])
+        self.assertIn("expected_record_volume", candidate["evidence"])
+
+    def test_openai_payload_uses_structured_specification_not_reference_source(self):
+        request = main.ServiceProgramGenerationRequest(
+            universe_file="CUSTOMER",
+            http_method="GET",
+            input_parameters=[main.InputParameter(name="CUST.ID", required=True)],
+            selection_logic="SELECT CUSTOMER WITH @ID = CUST.ID",
+            required_output_fields=["NAME"],
+            response_format="Single JSON object",
+            expected_record_volume="Small",
+            data_access_intent="Read-only",
+        )
+        captured = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "choices": [{
+                        "message": {
+                            "content": json.dumps({
+                                "source": "SUBROUTINE MVIS.GEN.CUSTOMER.GET(CUST.ID, RESPONSE)\nRETURN\n",
+                            }),
+                        },
+                    }],
+                }).encode("utf-8")
+
+        def fake_urlopen(http_request, timeout):
+            captured["payload"] = json.loads(http_request.data.decode("utf-8"))
+            captured["timeout"] = timeout
+            return FakeResponse()
+
+        with (
+            patch.dict("os.environ", {"OPENAI_API_KEY": "test-key"}, clear=False),
+            patch.object(service_programs, "urlopen", side_effect=fake_urlopen),
+        ):
+            result = service_programs._generate_unibasic_source_with_openai(
+                request,
+                "CUSTOMER",
+                {"name": {"name": "NAME", "type": "D", "attribute": 1}},
+            )
+
+        payload_text = json.dumps(captured["payload"])
+        self.assertNotIn("reference_source", payload_text)
+        self.assertIn("generation_specification", payload_text)
+        self.assertIn("generation_boundary", payload_text)
+        self.assertEqual(result["source"].splitlines()[0].strip(), "SUBROUTINE MVIS.GEN.CUSTOMER.GET(CUST.ID, RESPONSE)")
+
+    def test_phase4_generation_audit_round_trips_in_catalog(self):
+        audit = search_index.record_phase4_generation_audit(
+            "test-request-1",
+            workflow="button_2_openai",
+            status="generated",
+            questionnaire={"universe_file": "CUSTOMER"},
+            candidate_list=[{"canonical_identity": "candidate-1", "display_name": "BP/CANDIDATE"}],
+            rejected_candidates=[{"canonical_identity": "candidate-1", "display_name": "BP/CANDIDATE"}],
+            generation_specification={"generation_boundary": ["independent"]},
+            openai_status="succeeded",
+            reuse_check={"status": "no_substantial_reuse", "matches": []},
+            preview_artifact_id="preview-1",
+            generated_source_hash="hash-1",
+            parser_status="valid",
+            path=search_index.DEFAULT_CATALOG_PATH,
+        )
+        self.assertEqual(audit["request_id"], "test-request-1")
+        self.assertEqual(audit["status"], "generated")
+        self.assertEqual(audit["generation_specification"]["generation_boundary"], ["independent"])
+
+    def test_exact_selected_identity_must_match_candidate_display_name(self):
+        self.write_source(
+            "CUSTOMER.PAGE",
+            """      SUBROUTINE CUSTOMER.PAGE(CUST.ID)
+      OPEN CUSTOMER TO F
+      READ REC FROM F, CUST.ID
+      RESPONSE = '{"data":null}'
+      RETURN
+""",
+        )
+        resolution = main._resolve_existing_service_program(self.request())
+        candidate = resolution["programs"][0]
+        request_values = self.request().model_dump()
+        request = main.CandidateSourceCopyRequest(
+            **{
+                **request_values,
+                "input_parameters": [{"name": "CUST.ID", "required": True}],
+                "response_format": "Single JSON object",
+                "expected_record_volume": "Small",
+                "selected_program": candidate["display_name"],
+                "selected_candidate_identity": "incorrect-canonical-id",
+            }
+        )
+        with (
+            patch.object(service_programs, "_resolve_existing_service_program", return_value={
+                "status": "reuse",
+                "programs": [candidate],
+            }),
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                main.generate_from_candidate(request)
+            self.assertIn(raised.exception.status_code, {422, 404})
+
+    def test_rejected_candidate_identity_is_excluded_for_current_request_only(self):
+        self.write_source(
+            "CUSTOMER.PAGE",
+            """      SUBROUTINE CUSTOMER.PAGE(CUST.ID)
+      OPEN CUSTOMER TO F
+      SELECT CUSTOMER WITH CUST.ID = CUST.ID
+      RETURN
+""",
+        )
+        initial = main._resolve_existing_service_program(self.request())
+        rejected = initial["programs"][0]["canonical_identity"]
+
+        excluded = main._resolve_existing_service_program(
+            self.request(rejected_candidate_ids=[rejected])
+        )
+        fresh = main._resolve_existing_service_program(self.request())
+
+        self.assertEqual(excluded["status"], "no_match")
+        self.assertTrue(fresh["programs"])
+
     def test_exact_business_logic_requires_matching_contract_and_source_logic(self):
         self.write_source(
             "MVIS.GET.CUSTOMERS",
@@ -885,6 +1317,8 @@ END
         )
         request_values = self.request().model_dump()
         request_values["input_parameters"] = [{"name": "CUST.ID", "required": True}]
+        request_values.pop("response_format", None)
+        request_values.pop("expected_record_volume", None)
         request = main.ServiceProgramGenerationRequest(
             **request_values,
             response_format="JSON object",

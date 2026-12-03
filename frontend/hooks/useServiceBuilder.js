@@ -33,6 +33,7 @@ export function useServiceBuilder() {
   const [programResolution, setProgramResolution] = useState(null);
   // Hold the repository and data analysis report for the current request.
   const [intelligenceReport, setIntelligenceReport] = useState(null);
+  const [rejectedCandidateIds, setRejectedCandidateIds] = useState([]);
   // Reuse the repository-search state and actions from its dedicated hook.
   const repositorySearchState = useRepositorySearch();
   // Indicate that the selected UniVerse file is being checked.
@@ -429,6 +430,11 @@ export function useServiceBuilder() {
       return;
     }
     let service;
+    const reviewedResolution = programResolution;
+    const rejectedIds = (reviewedResolution.programs ?? [])
+      .map((candidate) => candidate.canonical_identity)
+      .filter(Boolean);
+    setRejectedCandidateIds(rejectedIds);
     try {
       service = JSON.parse(effectiveDraftSpecification).service;
     } catch {
@@ -440,7 +446,6 @@ export function useServiceBuilder() {
       return;
     }
     // Retain the reviewed candidate report while the new preview is requested.
-    const reviewedResolution = programResolution;
     setProgramResolution({ ...reviewedResolution, status: 'generating', generation_provider: 'openai' });
     try {
       // Explicitly authorize a new implementation after candidate review.
@@ -454,6 +459,7 @@ export function useServiceBuilder() {
         expected_record_volume: service.expected_record_volume,
         data_access_intent: service.data_access_intent,
         allow_new_implementation: true,
+        rejected_candidate_ids: rejectedIds,
       });
       setProgramResolution({
         ...data,
@@ -525,6 +531,7 @@ export function useServiceBuilder() {
         expected_record_volume: service.expected_record_volume,
         data_access_intent: service.data_access_intent,
         selected_program: candidate.display_name,
+        selected_candidate_identity: candidate.canonical_identity,
       });
       setProgramResolution(data);
     } catch (error) {

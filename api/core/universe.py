@@ -15,7 +15,7 @@ def universe_session() -> Iterator[uopy._session.Session]:
         host=os.environ["UNIVERSE_HOST"],
         user=os.environ["UNIVERSE_USER"],
         password=os.environ["UNIVERSE_PASSWORD"],
-        account=config.UNIVERSE_ACCOUNT,
+        account=os.environ.get("UNIVERSE_ACCOUNT", "").strip() or config.UNIVERSE_ACCOUNT,
     )
     try:
         yield session
@@ -63,7 +63,7 @@ def read_dictionary_fields(
 def require_file(session: uopy._session.Session, universe_file: str) -> str:
     file_name = universe_file.strip()
     if not file_name:
-        raise HTTPException(status_code=404, detail="UniVerse file '' was not found in the DEMO account.")
+        raise HTTPException(status_code=404, detail="UniVerse file name is empty.")
 
     try:
         with uopy.File(file_name, session=session):
@@ -72,7 +72,7 @@ def require_file(session: uopy._session.Session, universe_file: str) -> str:
         if exc.code in {14002, 31000, 31001}:
             raise HTTPException(
                 status_code=404,
-                detail=f"UniVerse file '{file_name}' was not found in the DEMO account.",
+                detail=f"UniVerse file '{file_name}' was not found in the configured account.",
             ) from exc
         raise
     return file_name

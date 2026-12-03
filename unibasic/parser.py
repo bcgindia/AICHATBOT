@@ -908,6 +908,19 @@ class UniBasicParser:
                     "error",
                     location,
                 ))
+        elif operation == "READNEXT":
+            rest_clause = rest
+            from_index = _top_level_index(rest_clause, {"FROM"})
+            target_tokens = rest_clause[:from_index] if from_index is not None else rest_clause
+            handle_tail = rest_clause[from_index + 1:] if from_index is not None else []
+            clause_index = _top_level_index(handle_tail, _CLAUSE_WORDS)
+            attributes.update({
+                "target": _text(target_tokens),
+                "handle": _text(handle_tail[:clause_index]) if clause_index is not None else _text(handle_tail),
+                "key": None,
+                "clauses": _text(handle_tail[clause_index:]) if clause_index is not None else "",
+                "result_consumption": "readnext",
+            })
         elif operation in {"READ", "READU", "READV", "READVU", "READL", "MATREAD"}:
             from_index = _top_level_index(rest, {"FROM"})
             target_tokens = rest[:from_index] if from_index is not None else rest
