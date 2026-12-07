@@ -323,6 +323,60 @@ class _ExpressionParser:
                         [expression, *indices],
                     )
                     self.position = close + 1
+            if self.position < len(self.tokens) and self.tokens[self.position].text == "[":
+                opening = self.tokens[self.position]
+                close = _matching_close(self.tokens, self.position, "[", "]")
+                if close is None:
+                    self.diagnostics.append(Diagnostic(
+                        "UNCLOSED_SUBSTRING_REFERENCE",
+                        "Substring reference has no closing bracket.",
+                        "error",
+                        opening.location,
+                    ))
+                    return Expression("partial", token.location, token.text, [expression])
+                parts = _split_commas(self.tokens[self.position + 1:close])
+                self.position = close + 1
+                if len(parts) != 2 or any(not part for part in parts):
+                    self.diagnostics.append(Diagnostic(
+                        "MALFORMED_SUBSTRING_REFERENCE",
+                        "Substring reference requires a start position and a length.",
+                        "error",
+                        SourceLocation(
+                            opening.location.line,
+                            opening.location.column,
+                            self.tokens[close].location.end_line,
+                            self.tokens[close].location.end_column,
+                        ),
+                    ))
+                    return Expression("partial", token.location, token.text, [expression])
+                indices: list[Expression] = []
+                for part in parts:
+                    index = _ExpressionParser(part, self.diagnostics).parse()
+                    if index is None:
+                        self.diagnostics.append(Diagnostic(
+                            "MISSING_SUBSTRING_OPERAND",
+                            "Substring start position and length must be expressions.",
+                            "error",
+                            SourceLocation(
+                                opening.location.line,
+                                opening.location.column,
+                                self.tokens[close].location.end_line,
+                                self.tokens[close].location.end_column,
+                            ),
+                        ))
+                        return Expression("partial", token.location, token.text, [expression])
+                    indices.append(index)
+                expression = Expression(
+                    "substring_reference",
+                    SourceLocation(
+                        expression.location.line,
+                        expression.location.column,
+                        self.tokens[close].location.end_line,
+                        self.tokens[close].location.end_column,
+                    ),
+                    token.text,
+                    [expression, *indices],
+                )
         else:
             self.diagnostics.append(Diagnostic(
                 "EXPECTED_EXPRESSION",

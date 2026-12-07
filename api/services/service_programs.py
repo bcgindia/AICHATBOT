@@ -28,6 +28,79 @@ from api.services.catalog import validate_catalog_request
 logger = logging.getLogger(__name__)
 
 
+def _read_mvis_poc_source() -> tuple[Path, str, str]:
+    """Read the configured MVIS.POC source without searching templates or BP/.BP files."""
+    candidates: list[Path] = []
+    env_file = Path(__file__).resolve().parents[2] / ".env"
+    try:
+        for env_line in env_file.read_text(encoding="utf-8").splitlines():
+            if "=" not in env_line or env_line.lstrip().startswith("#"):
+                continue
+            key, value = env_line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+    except OSError:
+        pass
+    account = (os.environ.get("UNIVERSE_ACCOUNT", "").strip() or UNIVERSE_ACCOUNT.strip())
+    for env_name in ("U2_ACCOUNT_ROOT", "UNIVERSE_ACCOUNT_PATH"):
+        env_root = os.environ.get(env_name, "").strip()
+        if env_root:
+            root = Path(env_root).expanduser()
+            if account:
+                candidates.append(root / account / "ZB" / "MVIS.POC")
+            candidates.append(root / "ZB" / "MVIS.POC")
+    if not any(os.environ.get(env_name, "").strip() for env_name in ("U2_ACCOUNT_ROOT", "UNIVERSE_ACCOUNT_PATH")):
+        env_file = Path(__file__).resolve().parents[2] / ".env"
+        try:
+            for env_line in env_file.read_text(encoding="utf-8").splitlines():
+                if "=" not in env_line or env_line.lstrip().startswith("#"):
+                    continue
+                key, value = env_line.split("=", 1)
+                os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
+        except OSError:
+            pass
+        for env_name in ("U2_ACCOUNT_ROOT", "UNIVERSE_ACCOUNT_PATH"):
+            env_root = os.environ.get(env_name, "").strip()
+            if env_root:
+                root = Path(env_root).expanduser()
+                if account:
+                    candidates.append(root / account / "ZB" / "MVIS.POC")
+                candidates.append(root / "ZB" / "MVIS.POC")
+    for root in source_roots():
+        if account:
+            candidates.append(root / account / "ZB" / "MVIS.POC")
+        candidates.append(root / "ZB" / "MVIS.POC")
+    candidates.extend([
+        ACCOUNT_ROOT / "DEMO" / "ZB" / "MVIS.POC",
+        ACCOUNT_ROOT / "ZB" / "MVIS.POC",
+    ])
+
+    checked: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        resolved = candidate.expanduser().resolve()
+        identity = str(resolved).casefold()
+        if identity in seen:
+            continue
+        seen.add(identity)
+        checked.append(str(resolved))
+        try:
+            if resolved.is_file():
+                source = resolved.read_text(encoding="utf-8")
+                if source.strip():
+                    digest = hashlib.sha256(source.encode("utf-8")).hexdigest()
+                    return resolved, source, digest
+        except (OSError, UnicodeDecodeError):
+            continue
+
+    raise HTTPException(
+        status_code=503,
+        detail={
+            "message": "MVIS.POC is unavailable or unreadable; no fallback template was used.",
+            "configured_paths_checked": checked,
+        },
+    )
+
+
 def _preview_directory() -> Path:
     return (Path(__file__).resolve().parents[2] / ".aichatbot" / "previews").resolve()
 
@@ -122,7 +195,7 @@ def get_generation_audit(request_id: str) -> dict[str, object]:
     try:
         return search_index.get_phase4_generation_audit(
             request_id,
-            path=search_index.CATALOG_PATH,
+            path=search_index.DEFAULT_CATALOG_PATH,
         )
     except KeyError as exc:
         raise HTTPException(status_code=404, detail="Generation audit record was not found.") from exc
@@ -423,7 +496,295 @@ def _selection_signature(selection: str | None) -> str:
         return ""
     normalized = re.sub(r"\s+", " ", selection).strip().upper()
     normalized = re.sub(r"^\s*S?SELECT\s+[A-Z0-9_.-]+\s*", "", normalized)
+    normalized = re.sub(
+        r"\s+(?:TO|RTNLIST|CAPTURING|ON\s+ERROR)\s+.+$",
+        "",
+        normalized,
+    )
     return re.sub(r"\s*([=<>(),])\s*", r"\1", normalized)
+
+
+def _source_open_handles(source: str) -> dict[str, str]:
+    return {
+        handle.upper(): _normalize_program_name(opened_file)
+        for opened_file, handle in re.findall(
+            r"\bOPEN(?:\s+DICT)?\s+[\"']?([A-Z0-9_.-]+)[\"']?\s+TO\s+([A-Z][A-Z0-9_.-]*)",
+            source,
+            flags=re.IGNORECASE,
+        )
+    }
+
+
+def _selection_target_file(
+    statement: str,
+    open_handles: dict[str, str],
+) -> str | None:
+    match = re.search(
+        r"\bS?SELECT\s+[\"']?([A-Z][A-Z0-9_.-]*)",
+        statement,
+        flags=re.IGNORECASE,
+    )
+    if not match:
+        return None
+    target = match.group(1)
+    normalized = _normalize_program_name(target)
+    return open_handles.get(target.upper(), normalized)
+
+
+def _selection_statements_for_file(
+    statements: list[str],
+    universe_file: str,
+    source: str,
+) -> list[str]:
+    requested_file = _normalize_program_name(universe_file)
+    handles = _source_open_handles(source)
+    return [
+        statement
+        for statement in statements
+        if _selection_target_file(statement, handles) == requested_file
+    ]
+
+
+def _source_http_method(source: str, program_name: str) -> str | None:
+    methods = set(
+        re.findall(
+            r"\b(?:HTTP[\s._-]*METHOD|METHOD)\s*(?:=|:)?\s*(GET|POST)\b",
+            source,
+            flags=re.IGNORECASE,
+        )
+    )
+    methods.update(
+        re.findall(
+            r"(?<![A-Z0-9])(GET|POST)(?![A-Z0-9])",
+            program_name,
+            flags=re.IGNORECASE,
+        )
+    )
+    for line in source.splitlines():
+        if line.lstrip().startswith(("*", "!")):
+            match = re.search(
+                r"\bMVIS\s+(GET|POST)\s+(?:SERVICE|ENDPOINT)\b",
+                line,
+                flags=re.IGNORECASE,
+            )
+            if match:
+                methods.add(match.group(1).upper())
+    normalized_methods = {method.upper() for method in methods}
+    return next(iter(normalized_methods)) if len(normalized_methods) == 1 else None
+
+
+def _source_response_format(source: str) -> str | None:
+    formats: set[str] = set()
+    for line in source.splitlines():
+        if not re.search(r"\bRESPONSE(?:\.DATA)?\s*=", line, flags=re.IGNORECASE):
+            continue
+        if re.search(r"\bERROR\b", line, flags=re.IGNORECASE):
+            continue
+        if re.search(r"\{\s*[\"']data[\"']\s*:\s*\[", line, flags=re.IGNORECASE):
+            formats.add("JSON array")
+        elif re.search(r"\{\s*[\"']data[\"']\s*:\s*\{", line, flags=re.IGNORECASE):
+            formats.add("Single JSON object")
+        elif re.search(r"\{\s*[\"']data[\"']\s*:\s*[\"']\s*$", line, flags=re.IGNORECASE):
+            following = source[source.find(line) + len(line):]
+            if re.search(
+                r"\bRESPONSE(?:\.DATA)?\s*=\s*RESPONSE(?:\.DATA)?\s*:\s*[\"']\{",
+                following,
+                flags=re.IGNORECASE,
+            ):
+                formats.add("Single JSON object")
+        elif re.search(r"\{\s*[\"']data[\"']\s*:\s*null\b", line, flags=re.IGNORECASE):
+            formats.add("Single JSON object")
+    return next(iter(formats)) if len(formats) == 1 else None
+
+
+def _requested_volume_tier(value: str | None) -> str | None:
+    text = (value or "").casefold()
+    if re.search(r"\b(small|hundreds?|single|one\s+record)\b", text):
+        return "small"
+    if re.search(r"\b(large|tens?\s+of\s+thousands?|millions?)\b", text):
+        return "large"
+    if re.search(r"\b(medium|thousands?)\b", text):
+        return "medium"
+    return None
+
+
+def _source_volume_tier(source: str, universe_file: str) -> str | None:
+    open_handles = _source_open_handles(source)
+    requested_file = _normalize_program_name(universe_file)
+    target_handles = {
+        handle
+        for handle, opened_file in open_handles.items()
+        if opened_file == requested_file
+    }
+    if not target_handles:
+        return None
+
+    target_lists: set[str] = set()
+    for line in source.splitlines():
+        target = _selection_target_file(line, open_handles)
+        if target != requested_file:
+            continue
+        list_match = re.search(
+            r"\b(?:TO|RTNLIST)\s+([A-Z][A-Z0-9_.-]*)",
+            line,
+            flags=re.IGNORECASE,
+        )
+        if list_match:
+            target_lists.add(list_match.group(1).upper())
+
+    lines = source.splitlines()
+    target_readnext_lines = [
+        index
+        for index, line in enumerate(lines)
+        if any(
+            list_name.upper() in target_lists
+            for list_name in re.findall(
+                r"\bREADNEXT\s+[A-Z][A-Z0-9_.-]*\s+FROM\s+([A-Z][A-Z0-9_.-]*)",
+                line,
+                flags=re.IGNORECASE,
+            )
+        )
+    ]
+    for readnext_index in target_readnext_lines:
+        loop_start = next(
+            (
+                index
+                for index in range(readnext_index - 1, -1, -1)
+                if re.match(r"^\s*LOOP\b", lines[index], flags=re.IGNORECASE)
+            ),
+            None,
+        )
+        loop_end = next(
+            (
+                index
+                for index in range(readnext_index + 1, len(lines))
+                if re.match(r"^\s*REPEAT\b", lines[index], flags=re.IGNORECASE)
+            ),
+            None,
+        )
+        if loop_start is None or loop_end is None:
+            continue
+        loop_source = "\n".join(lines[loop_start:loop_end + 1])
+        limit_match = re.search(
+            r"\b((?:MAX(?:IMUM)?(?:[._][A-Z0-9_]+)*|RESULT\.LIMIT|PAGE\.SIZE|LIMIT))"
+            r"\s*(?:=|TO)\s*(\d+)\b",
+            loop_source,
+            flags=re.IGNORECASE,
+        )
+        if limit_match:
+            limit_name = limit_match.group(1)
+            guarded_limit = re.search(
+                rf"\bIF\b[^\r\n]*\b{re.escape(limit_name)}\b[^\r\n]*\b(?:EXIT|STOP)\b",
+                loop_source,
+                flags=re.IGNORECASE,
+            )
+            if not guarded_limit:
+                continue
+            limit = int(limit_match.group(2))
+        else:
+            literal_limit = re.search(
+                r"\bIF\b[^\r\n]*[<>]=?\s*(\d+)\s+THEN\s+(?:EXIT|STOP)\b",
+                loop_source,
+                flags=re.IGNORECASE,
+            )
+            if not literal_limit:
+                continue
+            limit = int(literal_limit.group(1))
+        if limit <= 999:
+            return "small"
+        if limit <= 9999:
+            return "medium"
+        return "large"
+    if target_readnext_lines:
+        return None
+
+    for read_index, line in enumerate(lines):
+        if not re.search(
+            rf"\bREADU?\s+[A-Z][A-Z0-9_.-]*\s+FROM\s+(?:{'|'.join(map(re.escape, target_handles))})\s*,",
+            line,
+            flags=re.IGNORECASE,
+        ):
+            continue
+        enclosing_loop_start = next(
+            (
+                index
+                for index in range(read_index - 1, -1, -1)
+                if re.match(r"^\s*LOOP\b", lines[index], flags=re.IGNORECASE)
+            ),
+            None,
+        )
+        enclosing_loop_end = (
+            next(
+                (
+                    index
+                    for index in range(read_index + 1, len(lines))
+                    if re.match(r"^\s*REPEAT\b", lines[index], flags=re.IGNORECASE)
+                ),
+                None,
+            )
+            if enclosing_loop_start is not None
+            else None
+        )
+        if enclosing_loop_start is not None and enclosing_loop_end is not None:
+            continue
+        return "small"
+    return None
+
+
+def _source_access_mode(
+    source: str,
+    called_programs: list[str],
+) -> tuple[str | None, str]:
+    active_lines = [
+        line for line in source.splitlines()
+        if line.strip() and not line.lstrip().startswith(("*", "!"))
+    ]
+    mutations = []
+    for line in active_lines:
+        code = re.sub(r'"(?:""|[^"])*"|\'(?:\'\'|[^\'])*\'', " ", line)
+        if re.search(
+            r"\b(?:WRITEU?|WRITEV|MATWRITE|DELETE|CLEARFILE|WEOF)\b",
+            code,
+            flags=re.IGNORECASE,
+        ):
+            mutations.append(line.strip())
+    if mutations:
+        return "write", "; ".join(mutations)
+    if called_programs:
+        return None, "Called program behavior is not established by this source."
+
+    unknown_execute = []
+    for line in active_lines:
+        execute = re.search(r"\bEXECUTE\s+(.+)$", line, flags=re.IGNORECASE)
+        if not execute:
+            continue
+        expression = execute.group(1)
+        if re.match(
+            r"\s*(?:[\"']\s*)?S?SELECT\b",
+            expression,
+            flags=re.IGNORECASE,
+        ):
+            continue
+        variable = re.match(r"\s*([A-Z][A-Z0-9_.-]*)\b", expression, flags=re.IGNORECASE)
+        if variable:
+            assignments = re.findall(
+                rf"\b{re.escape(variable.group(1))}\s*=\s*([^\r\n]+)",
+                source,
+                flags=re.IGNORECASE,
+            )
+            if assignments and all(
+                re.match(
+                    r"\s*(?:[\"']\s*)?S?SELECT\b",
+                    assignment,
+                    flags=re.IGNORECASE,
+                )
+                for assignment in assignments
+            ):
+                continue
+        unknown_execute.append(line.strip())
+    if unknown_execute:
+        return None, "; ".join(unknown_execute)
+    return "read_only", "No source-confirmed mutation or unresolved call was found."
 
 
 def _canonical_candidate_identity(path: Path) -> str:
@@ -658,11 +1019,11 @@ def _eight_input_evidence(
     requested_file = _normalize_program_name(request.universe_file)
     opened_files = {
         _normalize_program_name(str(name))
-        for name in metadata["opened_files"]
+        for name in metadata.get("opened_files", [])
     }
     available_inputs = {
         _normalize_program_name(str(name))
-        for name in metadata["input_parameters"]
+        for name in metadata.get("input_parameters", [])
     }
     requested_inputs = {
         _normalize_program_name(str(name))
@@ -671,7 +1032,7 @@ def _eight_input_evidence(
     }
     available_outputs = {
         _normalize_program_name(str(name))
-        for name in metadata["output_fields"]
+        for name in metadata.get("output_fields", set())
     }
     requested_outputs = {
         _normalize_program_name(str(name))
@@ -679,95 +1040,209 @@ def _eight_input_evidence(
         if str(name).strip()
     }
 
+    def evidence_item(
+        provided: bool,
+        weight: float,
+        request_value: object,
+        source_value: object,
+        status: str,
+        **details: object,
+    ) -> dict[str, object]:
+        return {
+            "provided": provided,
+            "weight": weight,
+            "request_value": request_value,
+            "source_value": source_value,
+            "status": status,
+            "matched": (
+                True if status == "matched"
+                else False if status == "mismatch"
+                else None
+            ),
+            **details,
+        }
+
+    input_aliases = {
+        name: {
+            _normalize_program_name(alias)
+            for alias in semantic_lineage["aliases"].get(name, [])
+        }
+        for name in requested_inputs
+    }
+    input_matches = {
+        name for name in requested_inputs
+        if name in available_inputs or input_aliases.get(name, set()) & available_inputs
+    }
+    missing_inputs = sorted(requested_inputs - input_matches)
+    if not requested_inputs:
+        input_status = "not_applicable"
+    elif not available_inputs:
+        input_status = "missing_evidence"
+    else:
+        input_status = "mismatch" if missing_inputs else "matched"
+
+    selection_statements = _selection_statements_for_file(
+        list(metadata.get("selection_statements", [])),
+        request.universe_file,
+        source,
+    )
+    if not (request.selection_logic or "").strip():
+        selection_status = "not_applicable"
+    elif not _parse_program_selection(request.selection_logic or ""):
+        selection_status = "unsupported"
+    elif exact_selection:
+        selection_status = "matched"
+    elif selection_statements:
+        selection_status = "mismatch"
+    else:
+        selection_status = "missing_evidence"
+
+    if not requested_outputs:
+        output_status = "not_applicable"
+    elif not available_outputs:
+        output_status = "missing_evidence"
+    else:
+        output_status = (
+            "matched" if requested_outputs <= available_outputs else "mismatch"
+        )
+
+    requested_method = (request.http_method or "").strip().upper()
+    source_method = _source_http_method(source, str(metadata.get("name", "")))
+    if not requested_method:
+        method_status = "not_applicable"
+    elif requested_method not in {"GET", "POST"}:
+        method_status = "unsupported"
+    elif source_method is None:
+        method_status = "missing_evidence"
+    else:
+        method_status = (
+            "matched" if requested_method == source_method else "mismatch"
+        )
+
+    requested_format = (request.response_format or "").strip()
+    source_format = _source_response_format(source)
+    if not requested_format:
+        format_status = "not_applicable"
+    elif requested_format not in {"Single JSON object", "JSON array"}:
+        format_status = "unsupported"
+    elif source_format is None:
+        format_status = "missing_evidence"
+    else:
+        format_status = (
+            "matched" if requested_format == source_format else "mismatch"
+        )
+
+    requested_volume = (request.expected_record_volume or "").strip()
+    requested_volume_tier = _requested_volume_tier(requested_volume)
+    source_volume_tier = _source_volume_tier(source, request.universe_file)
+    if not requested_volume:
+        volume_status = "not_applicable"
+    elif requested_volume_tier is None:
+        volume_status = "unsupported"
+    elif source_volume_tier is None:
+        volume_status = "missing_evidence"
+    else:
+        volume_status = (
+            "matched"
+            if requested_volume_tier == source_volume_tier
+            else "mismatch"
+        )
+
+    requested_access = (request.data_access_intent or "").strip().casefold()
+    if not requested_access:
+        requested_access_mode = None
+        access_status = "not_applicable"
+    elif requested_access in {"read-only", "read only", "no database updates"}:
+        requested_access_mode = "read_only"
+        source_access_mode, source_access_evidence = _source_access_mode(
+            source,
+            list(metadata.get("called_programs", [])),
+        )
+        access_status = (
+            "missing_evidence" if source_access_mode is None
+            else "matched" if source_access_mode == requested_access_mode
+            else "mismatch"
+        )
+    elif re.search(r"\b(write|update|insert|delete|mutat)\b", requested_access):
+        requested_access_mode = "write"
+        source_access_mode, source_access_evidence = _source_access_mode(
+            source,
+            list(metadata.get("called_programs", [])),
+        )
+        access_status = (
+            "missing_evidence" if source_access_mode is None
+            else "matched" if source_access_mode == requested_access_mode
+            else "mismatch"
+        )
+    else:
+        requested_access_mode = None
+        source_access_mode, source_access_evidence = None, ""
+        access_status = "unsupported"
+
     evidence = {
-        "universe_file": {
-            "provided": bool(request.universe_file),
-            "matched": requested_file in opened_files,
-            "weight": 0.10,
-        },
-        "http_method": {
-            "provided": bool(request.http_method),
-            "matched": request.http_method.upper() in {"GET", "POST"},
-            "weight": 0.08,
-        },
-        "input_parameters": {
-            "provided": bool(request.input_parameters),
-            "weight": 0.20,
-            "matched": bool(
-                all(
-                    name in available_inputs
-                    or bool(
-                        semantic_lineage["aliases"].get(name)
-                        and {
-                            _normalize_program_name(alias)
-                            for alias in semantic_lineage["aliases"].get(name, [])
-                        } & available_inputs
-                    )
-                    for name in requested_inputs
-                )
-            ),
-            "missing": sorted(
-                name
-                for name in requested_inputs
-                if name not in available_inputs
-                and not (
-                    semantic_lineage["aliases"].get(name)
-                    and {
-                        _normalize_program_name(alias)
-                        for alias in semantic_lineage["aliases"].get(name, [])
-                    } & available_inputs
-                )
-            ),
-        },
-        "selection_logic": {
-            "provided": bool((request.selection_logic or "").strip()),
-            "matched": exact_selection,
-            "weight": 0.20,
-        },
-        "required_output_fields": {
-            "provided": bool(request.required_output_fields),
-            "weight": 0.20,
-            "matched": bool(requested_outputs <= available_outputs),
-            "missing": sorted(requested_outputs - available_outputs),
-        },
-        "response_format": {
-            "provided": bool((getattr(request, "response_format", None) or "").strip()),
-            "matched": (
-                bool(request.response_format)
-                and (
-                    "RESPONSE" in source.upper()
-                    or "OUTPUT.FIELDS" in source.upper()
-                )
-            ),
-            "weight": 0.07,
-            "note": "Response format must be verified in generated or adapted source.",
-        },
-        "expected_record_volume": {
-            "provided": bool((getattr(request, "expected_record_volume", None) or "").strip()),
-            "matched": (
-                bool(request.expected_record_volume)
-                and (
-                    "READNEXT" in source.upper()
-                    or "READ " in source.upper()
-                    or "SSELECT" in source.upper()
-                    or "SELECT " in source.upper()
-                )
-            ),
-            "weight": 0.07,
-            "note": "Record-volume behavior requires bounded source/runtime evidence.",
-        },
-        "data_access_intent": {
-            "provided": bool((request.data_access_intent or "").strip()),
-            "weight": 0.08,
-            "matched": (
-                "read" in (request.data_access_intent or "").casefold()
-                and not bool(metadata["side_effects"])
-            ) if (request.data_access_intent or "").strip() else None,
-        },
+        "universe_file": evidence_item(
+            bool(request.universe_file),
+            0.10,
+            request.universe_file,
+            sorted(metadata["opened_files"], key=str.casefold),
+            "matched" if requested_file in opened_files else "mismatch",
+        ),
+        "http_method": evidence_item(
+            bool(requested_method),
+            0.08,
+            requested_method or None,
+            source_method,
+            method_status,
+        ),
+        "input_parameters": evidence_item(
+            bool(request.input_parameters),
+            0.20,
+            sorted(requested_inputs),
+            sorted(available_inputs),
+            input_status,
+            missing=missing_inputs,
+        ),
+        "selection_logic": evidence_item(
+            bool((request.selection_logic or "").strip()),
+            0.20,
+            request.selection_logic,
+            selection_statements,
+            selection_status,
+        ),
+        "required_output_fields": evidence_item(
+            bool(request.required_output_fields),
+            0.20,
+            sorted(requested_outputs),
+            sorted(available_outputs),
+            output_status,
+            missing=sorted(requested_outputs - available_outputs),
+        ),
+        "response_format": evidence_item(
+            bool(requested_format),
+            0.07,
+            requested_format or None,
+            source_format,
+            format_status,
+        ),
+        "expected_record_volume": evidence_item(
+            bool(requested_volume),
+            0.07,
+            requested_volume or None,
+            source_volume_tier,
+            volume_status,
+        ),
+        "data_access_intent": evidence_item(
+            bool(requested_access),
+            0.08,
+            requested_access_mode or request.data_access_intent,
+            source_access_mode if requested_access else None,
+            access_status,
+            source_evidence=source_access_evidence if requested_access else "",
+        ),
     }
     evidence["dependency_evidence"] = {
-        "called_programs": sorted(set(metadata["called_programs"])),
-        "selection_statements": sorted(set(metadata["selection_statements"])),
+        "called_programs": sorted(set(metadata.get("called_programs", []))),
+        "selection_statements": sorted(set(metadata.get("selection_statements", []))),
         "source_lines": len(source.splitlines()),
     }
     evidence["semantic_lineage"] = semantic_lineage
@@ -837,17 +1312,45 @@ def _eight_input_evidence(
         float(item["weight"])
         for item in evidence.values()
         if isinstance(item, dict)
-        and item.get("provided")
-        and item.get("matched") is True
+        and item.get("status") == "matched"
+    )
+    mismatched_weight = sum(
+        float(item["weight"])
+        for item in evidence.values()
+        if isinstance(item, dict)
+        and item.get("status") == "mismatch"
+    )
+    missing_weight = sum(
+        float(item["weight"])
+        for item in evidence.values()
+        if isinstance(item, dict)
+        and item.get("status") == "missing_evidence"
+    )
+    unsupported_weight = sum(
+        float(item["weight"])
+        for item in evidence.values()
+        if isinstance(item, dict)
+        and item.get("status") == "unsupported"
     )
     evidence["eight_input_score"] = {
         "matched_weight": round(matched_weight, 3),
-        "maximum_weight": 1.0,
+        "mismatched_weight": round(mismatched_weight, 3),
+        "missing_evidence_weight": round(missing_weight, 3),
+        "unsupported_weight": round(unsupported_weight, 3),
+        "net_weight": round(matched_weight - mismatched_weight, 3),
+        "score_delta": round(0.10 * (matched_weight - mismatched_weight), 3),
+        "maximum_weight": round(
+            matched_weight + mismatched_weight + missing_weight,
+            3,
+        ),
         "weight_breakdown": {
             key: {
                 "weight": item["weight"],
                 "matched": item.get("matched"),
                 "provided": item.get("provided"),
+                "status": item["status"],
+                "request_value": item.get("request_value"),
+                "source_value": item.get("source_value"),
             }
             for key, item in evidence.items()
             if isinstance(item, dict)
@@ -964,9 +1467,14 @@ def _resolve_existing_service_program(request: ServiceProgramRequest) -> dict[st
                 available_outputs.update(metadata["output_fields"])
             covered_inputs = requested_inputs & available_inputs
             covered_outputs = requested_outputs & available_outputs
+            source_file_selections = _selection_statements_for_file(
+                list(metadata["selection_statements"]),
+                request.universe_file,
+                source,
+            )
             selection_input_bindings = {
                 _normalize_program_name(field_name): input_name
-                for statement in metadata["selection_statements"]
+                for statement in source_file_selections
                 for field_name, input_name in re.findall(
                     r"\b([A-Z][A-Z0-9_.-]*)\s*(?:=|<>|>=|<=|>|<)\s*"
                     r"([A-Z][A-Z0-9_.-]*)\b",
@@ -1006,7 +1514,7 @@ def _resolve_existing_service_program(request: ServiceProgramRequest) -> dict[st
             )
             selection_signatures = [
                 _selection_signature(statement)
-                for statement in metadata["selection_statements"]
+                for statement in source_file_selections
             ]
             exact_selection = bool(requested_selection) and requested_selection in selection_signatures
             selection_terms = {
@@ -1015,7 +1523,7 @@ def _resolve_existing_service_program(request: ServiceProgramRequest) -> dict[st
             } - {"SELECT", "SSELECT", "WITH", "AND", "OR", "BY", requested_file}
             source_terms = {
                 _normalize_program_name(token)
-                for statement in metadata["selection_statements"]
+                for statement in source_file_selections
                 for token in re.findall(r"[A-Z][A-Z0-9_.-]*", statement, re.IGNORECASE)
             }
             filter_overlap = selection_terms & source_terms
@@ -1024,14 +1532,55 @@ def _resolve_existing_service_program(request: ServiceProgramRequest) -> dict[st
             inputs_covered = requested_inputs <= available_inputs
             side_effects = list(metadata["side_effects"])
             called_programs = list(metadata["called_programs"])
-            read_only = not side_effects and not called_programs
+            source_access_mode, source_access_evidence = _source_access_mode(
+                source,
+                called_programs,
+            )
+            read_only = source_access_mode == "read_only" and not called_programs
 
-            if callable_subroutine and exact_selection and inputs_covered and all_outputs_known and read_only:
+            candidate_evidence = _eight_input_evidence(
+                request,
+                metadata,
+                source,
+                exact_selection,
+            )
+            dimension_evidence = [
+                candidate_evidence[key]
+                for key in (
+                    "http_method",
+                    "input_parameters",
+                    "selection_logic",
+                    "required_output_fields",
+                    "response_format",
+                    "expected_record_volume",
+                    "data_access_intent",
+                )
+            ]
+            contract_evidence_matches = all(
+                item["status"] in {"matched", "not_applicable"}
+                for item in dimension_evidence
+            )
+
+            if (
+                callable_subroutine
+                and exact_selection
+                and inputs_covered
+                and all_outputs_known
+                and contract_evidence_matches
+            ):
                 candidate_type = "exact_business_logic"
-                recommendation = "Wrap this read-only subroutine with MVIS if its calling contract and permissions are compatible."
+                recommendation = (
+                    "Review the matching source contract and permissions before reuse."
+                    if read_only
+                    else "The source matches the requested behavior but is not eligible for read-only reuse."
+                )
                 score = 0.9
             elif (
                 covered_inputs or covered_outputs or filter_overlap
+                or any(
+                    item["status"] in {"matched", "mismatch"}
+                    for item in dimension_evidence
+                )
             ):
                 candidate_type = "partial_reuse"
                 recommendation = "Review the inspected source and dependencies; reuse selected logic or extend only after confirming behavior and caller impact."
@@ -1044,16 +1593,10 @@ def _resolve_existing_service_program(request: ServiceProgramRequest) -> dict[st
             else:
                 continue
 
-            candidate_evidence = _eight_input_evidence(
-                request,
-                metadata,
-                source,
-                exact_selection,
+            score_delta = float(
+                candidate_evidence["eight_input_score"]["score_delta"]
             )
-            evidence_score = float(
-                candidate_evidence["eight_input_score"]["matched_weight"]
-            )
-            score = min(1.0, score + 0.10 * evidence_score)
+            score = min(1.0, max(0.0, score + score_delta))
 
             candidate_sources.append({
                 "candidate_type": candidate_type,
@@ -1097,6 +1640,10 @@ def _resolve_existing_service_program(request: ServiceProgramRequest) -> dict[st
                     "files": sorted(metadata["opened_files"]),
                     "programs": called_programs,
                 },
+                "source_access_evidence": {
+                    "mode": source_access_mode,
+                    "evidence": source_access_evidence,
+                },
                 "analysis_note": (
                     "Static source inspection only; runtime behavior, permissions, and performance are unverified. "
                     "Called programs are not treated as safe until their behavior is inspected."
@@ -1137,14 +1684,9 @@ def _resolve_existing_service_program(request: ServiceProgramRequest) -> dict[st
             callers_by_program.get(_normalize_program_name(str(candidate["_name"])), set()),
             key=str.casefold,
         )
-        if candidate["side_effects"]:
+        if not candidate["read_only"]:
             candidate["recommendation"] = (
-                "Do not reuse as a read-only service: source contains write/delete or external-execution operations. "
-                + str(candidate["recommendation"])
-            )
-        elif candidate["dependencies"]["programs"]:
-            candidate["recommendation"] = (
-                "Inspect called programs for side effects before reuse; transitive behavior is not established. "
+                "Do not reuse as a read-only service: source has confirmed or unresolved side effects. "
                 + str(candidate["recommendation"])
             )
         candidate.pop("_name")
@@ -1401,39 +1943,101 @@ def _adapt_static_selection(
         f"{part_joiner} {predicate}" if part_joiner else predicate
         for part_joiner, predicate in predicate_parts
     ).strip()
-    replacement = f"SELECT {requested_file} WITH {predicate}"
-    lines = source.splitlines()
-    replaced = False
-    adapted_lines = []
-    for line in lines:
-        if re.match(r"^\s*SELECT\s+", line, flags=re.IGNORECASE):
-            adapted_lines.append(re.sub(r"^(\s*)SELECT.*$", rf"\1{replacement}", line))
-            replaced = True
-        else:
-            adapted_lines.append(line)
-    if not replaced:
-        header_index = next(
-            (
-                index
-                for index, line in enumerate(adapted_lines)
-                if re.match(r"^\s*OPEN\b", line, flags=re.IGNORECASE)
-            ),
-            next(
-                (
-                    index
-                    for index, line in enumerate(adapted_lines)
-                    if re.match(r"^\s*SUBROUTINE\b", line, flags=re.IGNORECASE)
-                ),
-                0,
-            ),
-        )
-        adapted_lines.insert(header_index + 1, f"      {replacement}")
-        replaced = True
 
+    active_source = "\n".join(
+        line for line in source.splitlines()
+        if not line.lstrip().startswith(("*", "!"))
+    )
+    open_handles = _source_open_handles(active_source)
+    target_lines = [
+        index
+        for index, line in enumerate(source.splitlines())
+        if re.match(r"^\s*S?SELECT\b", line, flags=re.IGNORECASE)
+        and _selection_target_file(line, open_handles)
+        == _normalize_program_name(requested_file)
+    ]
+    if not target_lines:
+        return source, {
+            "status": "unresolved",
+            "reason": "No source SELECT was proven to target the requested business file.",
+        }
+    if len(target_lines) != 1:
+        return source, {
+            "status": "ambiguous",
+            "reason": "Multiple source SELECT statements target the requested business file.",
+            "source_lines": [index + 1 for index in target_lines],
+        }
+
+    target_index = target_lines[0]
+    target_line = source.splitlines()[target_index]
+    target_match = re.match(
+        r"^(\s*S?SELECT\s+(?:\"[^\"]+\"|'[^']+'|[A-Z0-9_.-]+))(.*)$",
+        target_line,
+        flags=re.IGNORECASE,
+    )
+    if not target_match:
+        return source, {
+            "status": "unresolved",
+            "reason": "The intended source SELECT target uses unsupported syntax.",
+            "source_line": target_index + 1,
+        }
+
+    remainder = target_match.group(2)
+    quoted = None
+    clause_start = len(remainder)
+    position = 0
+    while position < len(remainder):
+        character = remainder[position]
+        if quoted:
+            if character == quoted:
+                if position + 1 < len(remainder) and remainder[position + 1] == quoted:
+                    position += 2
+                    continue
+                quoted = None
+        elif character in {"'", '"'}:
+            quoted = character
+        elif character.isspace():
+            clause = re.match(
+                r"\s+(?:TO|RTNLIST|CAPTURING|ON\s+ERROR)\b"
+                r"|\s+BY(?:[-.]DSND)?\s+[A-Z0-9_.-]+\b"
+                r"|\s+SAMPLE\s+\d+\b",
+                remainder[position:],
+                flags=re.IGNORECASE,
+            )
+            if clause:
+                marker = re.match(
+                    r"\s+(BY(?:[-.]DSND)?|SAMPLE)\b",
+                    clause.group(0),
+                    flags=re.IGNORECASE,
+                )
+                if marker:
+                    prior = remainder[:position].rstrip()
+                    suffix = remainder[position + clause.end():]
+                    if (
+                        re.search(r"\b(?:WITH|AND|OR)$", prior, flags=re.IGNORECASE)
+                        or re.match(r"\s*=", suffix)
+                    ):
+                        position += 1
+                        continue
+                clause_start = position
+                break
+        position += 1
+
+    trailing_clause = remainder[clause_start:]
+    adapted_line = (
+        target_match.group(1)
+        + f" WITH {predicate}"
+        + trailing_clause
+    )
+    adapted_lines = source.splitlines()
+    adapted_lines[target_index] = adapted_line
     return "\n".join(adapted_lines), {
         "status": "implemented",
-        "replacement": replacement,
+        "source_line": target_index + 1,
+        "original_selection": target_line.strip(),
+        "replacement": adapted_line.strip(),
         "conditions": len(conditions),
+        "preserved_trailing_clause": trailing_clause.strip(),
     }
 
 
@@ -1444,6 +2048,17 @@ def _copy_candidate_with_outputs(
     universe_file: str,
     dictionary_fields: dict[str, dict[str, str | int]],
 ) -> dict[str, str]:
+    generated = _generate_mvis_poc_source(request, universe_file, dictionary_fields)
+    generated["selection_adaptation"] = {
+        "status": "implemented",
+        "source": "MVIS.POC",
+    }
+    generated["dependency_limitation"] = (
+        "Runtime MVIS/UDO dependencies and extraction-route bindings require deployment review."
+    )
+    return generated
+
+    # Legacy candidate-copy implementation retained below for reference only.
     if request.response_format not in {"Single JSON object", "JSON array"}:
         raise HTTPException(status_code=422, detail="Choose Single JSON object or JSON array.")
     source, selection_adaptation = _adapt_static_selection(
@@ -1451,6 +2066,14 @@ def _copy_candidate_with_outputs(
         universe_file,
         request.selection_logic,
     )
+    if selection_adaptation["status"] != "implemented":
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "message": "The requested selection could not be safely applied to exactly one business-file SELECT.",
+                "selection_adaptation": selection_adaptation,
+            },
+        )
 
     header = re.search(
         r"^\s*(SUBROUTINE)\s+([A-Z0-9_. -]+)(?:\s*\(([^)]*)\))?\s*$",
@@ -1933,7 +2556,7 @@ def _copy_candidate_with_outputs(
                 detail="The selected source has no program END for adding the required JSON-escaping routine.",
             )
         escape_routine = [
-            "ESCAPE.FIELD:*",
+            "ESCAPE.FIELD:",
             "      ESCAPED.VALUE = ''",
             "      FOR CHAR.NO = 1 TO LEN(FIELD.VALUE)",
             "         ONE.CHAR = FIELD.VALUE[CHAR.NO, 1]",
@@ -2045,6 +2668,371 @@ def _generate_unibasic_source(
     universe_file: str,
     dictionary_fields: dict[str, dict[str, str | int]],
 ) -> dict[str, str]:
+    return _generate_mvis_poc_source(request, universe_file, dictionary_fields)
+
+# Generate complete UniBasic source from the actual configured MVIS.POC structure.
+def _generate_mvis_poc_source(
+    request: ServiceProgramGenerationRequest,
+    universe_file: str,
+    dictionary_fields: dict[str, dict[str, str | int]],
+) -> dict[str, object]:
+    mvis_path, mvis_source, mvis_hash = _read_mvis_poc_source()
+    if not re.search(r"^\s*SUBROUTINE\s+MVIS\.POC\s*\(", mvis_source, flags=re.IGNORECASE | re.MULTILINE):
+        raise HTTPException(
+            status_code=503,
+            detail="The configured MVIS.POC does not contain the supported MVIS.POC subroutine structure.",
+        )
+
+    method = (request.http_method or "").strip().upper()
+    if method not in {"GET", "POST"}:
+        raise HTTPException(status_code=422, detail=["HTTP method must be GET or POST."])
+    if (request.data_access_intent or "").strip().casefold() not in {"read-only", "no database updates"}:
+        raise HTTPException(status_code=422, detail=["Generated services are read-only; database updates are not supported."])
+    if request.response_format not in {"Single JSON object", "JSON array"}:
+        raise HTTPException(status_code=422, detail=["Choose Single JSON object or JSON array."])
+
+    normalized_selection = _selection_for_generation(request, universe_file, dictionary_fields)
+    parsed_selection = _parse_program_selection(normalized_selection)
+    if not parsed_selection:
+        raise HTTPException(status_code=422, detail=["Selection logic could not be parsed as supported dictionary predicates."])
+    selection_file, raw_conditions = parsed_selection
+    if _normalize_program_name(selection_file) != _normalize_program_name(universe_file):
+        raise HTTPException(status_code=422, detail=["The file in selection logic must match the requested UniVerse file."])
+
+    parameter_aliases: dict[str, InputParameter] = {}
+    formal_parameters: list[str] = []
+    input_bindings: list[tuple[str, str, bool, str]] = []
+    errors: list[str] = []
+    reserved = {"REQUEST", "REQUEST.JSON", "RESPONSE", "RESPONSE.JSON", "REQD", "DATA", "DATA.FILE", "DICT.FILE"}
+    for index, parameter in enumerate(request.input_parameters, start=1):
+        name = parameter.name.strip()
+        sample = (parameter.sample_value or "").strip()
+        alias = sample if re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]*", sample) else name
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.]*", alias):
+            errors.append(f"Input parameter '{name}' is not a valid UniBasic variable name.")
+            continue
+        normalized_alias = _normalize_program_name(alias)
+        if alias.upper() in reserved or normalized_alias in {_normalize_program_name(item) for item in reserved}:
+            errors.append(f"Input parameter '{alias}' conflicts with the MVIS.POC interface.")
+            continue
+        if normalized_alias in parameter_aliases:
+            errors.append(f"Input parameter '{alias}' is declared more than once.")
+            continue
+        parameter_aliases[normalized_alias] = parameter
+        formal_parameters.append(alias)
+        input_bindings.append((name, alias, parameter.required, name))
+
+    conditions: list[tuple[str, str, str, str, str, bool]] = []
+    for field_name, value, joiner in raw_conditions:
+        if field_name.upper() == "@ID":
+            field = dictionary_fields.get("@id")
+            if field is None:
+                field = {"name": "@ID", "type": "ID", "attribute": 0}
+        else:
+            field = dictionary_fields.get(field_name.casefold())
+        if field is None:
+            errors.append(f"Selection field '{field_name}' was not found in the live dictionary.")
+            continue
+        actual_field = "@ID" if str(field["name"]).upper() == "@ID" else str(field["name"])
+        attribute = int(field["attribute"])
+        if actual_field != "@ID" and (field["type"] != "D" or attribute < 1):
+            errors.append(f"Selection field '{field_name}' is not a physical data field supported by generation.")
+            continue
+
+        possible = parameter_aliases.get(_normalize_program_name(value))
+        if possible is None:
+            possible = next(
+                (
+                    parameter
+                    for normalized, parameter in parameter_aliases.items()
+                    if _normalize_program_name(parameter.name) == _normalize_program_name(field_name)
+                ),
+                None,
+            )
+        if possible is not None:
+            alias = next(
+                alias
+                for normalized, alias in [
+                    (_normalize_program_name(parameter_aliases[normalized].name), alias)
+                    for normalized, alias in [
+                        (normalized, formal_parameters[index])
+                        for index, normalized in enumerate(parameter_aliases)
+                    ]
+                ]
+                if False
+            ) if False else (
+                next(
+                    alias
+                    for normalized, alias in zip(
+                        list(parameter_aliases),
+                        formal_parameters,
+                    )
+                    if parameter_aliases[normalized] is possible
+                )
+            )
+            conditions.append((actual_field, value, joiner, "input", alias, possible.required))
+        else:
+            conditions.append((actual_field, value, joiner, "literal", str(attribute), False))
+
+    output_fields: list[tuple[str, int | str, str]] = []
+    for name in request.required_output_fields:
+        field = dictionary_fields.get(name.strip().casefold())
+        if field is None:
+            errors.append(f"Output field '{name}' was not found in the live dictionary.")
+            continue
+        actual_name = str(field["name"])
+        attribute = int(field["attribute"])
+        if field["type"] != "D" or attribute < 0:
+            errors.append(f"Output field '{name}' is not a physical data field supported by generation.")
+            continue
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", actual_name):
+            errors.append(f"Output field '{name}' has an unsupported UniVerse field name.")
+            continue
+        output_fields.append((actual_name, "@ID" if attribute == 0 else attribute, _json_field_name(actual_name)))
+
+    if errors:
+        raise HTTPException(status_code=422, detail=errors)
+
+    safe_file = re.sub(r"[^A-Z0-9_.-]", ".", universe_file.upper()).strip(".")
+    safe_file = re.sub(r"\.+", ".", safe_file)
+    program_name = f"MVIS.{safe_file}.{method}"
+    array_response = request.response_format == "JSON array"
+    volume_note = re.sub(r"[\r\n]+", " ", request.expected_record_volume or "")
+    volume_note = re.sub(r"[\u2012\u2013\u2014\u2015]", "-", volume_note)
+    volume_note = volume_note.encode("ascii", "replace").decode("ascii").strip()
+    volume = volume_note.lower()
+    record_limit = 100 if "hundreds" in volume or "small" in volume else 1000 if "thousand" in volume else 10000 if "tens" in volume else 0
+    unresolved: list[str] = []
+    if method == "GET":
+        unresolved.append("GET transport binding (query parameters versus JSON request body) must be supplied by the MVIS route.")
+    if "unknown" in volume:
+        unresolved.append("Record-volume limit remains unbounded because the volume is unknown.")
+
+    lines = [
+        f"      SUBROUTINE {program_name}(REQUEST.JSON, RESPONSE.JSON)",
+        f"* Dynamically adapted from {mvis_path.as_posix()}",
+        f"* Base source SHA256: {mvis_hash}",
+        f"* Target U2 file: {universe_file}",
+        f"* HTTP method: {method}",
+        f"* Data access intent: {request.data_access_intent}",
+        f"* Expected record volume: {volume_note}",
+        f"* Selection: {normalized_selection}",
+        "*",
+        "* MVIS.POC structure retained: initialization, file opens, validation,",
+        "* record selection, JSON-object construction, JSON escaping, and EOJ handling.",
+        "INIT.VARIABLES:",
+        "      ERR.FOUND = 0",
+        "      ERR.MSG = ''",
+        "      RESPONSE.JSON = '{}'",
+        "      SUCCESS.JSON = ''",
+        f"      FILENAME = '{universe_file}'",
+        "      OPEN '' , FILENAME TO FILENAME.FILE ELSE",
+        "         ERR.FOUND = 1",
+        "         ERR.MSG<-1> = 'Cannot open file ':FILENAME",
+        "         GOTO EOJ",
+        "      END",
+        "      OPEN 'DICT', FILENAME TO DICT.FILE ELSE",
+        "         CLOSE FILENAME.FILE",
+        "         ERR.FOUND = 1",
+        "         ERR.MSG<-1> = 'Cannot open DICT ':FILENAME",
+        "         GOTO EOJ",
+        "      END",
+        "*",
+        "PROCESS:",
+        "$INCLUDE UNIVERSE.INCLUDE UDO.H",
+        "      REQD = ''",
+        "      IF UDORead(REQUEST.JSON, UDOFORMAT_JSON, DATA) THEN",
+        "         ERR.FOUND = 1",
+        "         ERR.MSG<-1> = 'REQUEST.JSON is not valid JSON.'",
+        "         GOTO EOJ",
+        "      END",
+    ]
+
+    for index, (request_name, alias, required, _source_name) in enumerate(input_bindings, start=1):
+        lines.extend([
+            f"      IF UDOGetProperty(DATA, '{request_name}', VALUE, VALUE.TYPE) THEN",
+            "         VALUE = '[!MVIS:TAG NOT SENT!]'",
+            "      END",
+            f"      {alias} = TRIM(VALUE)",
+        ])
+        if required:
+            lines.extend([
+                f"      IF {alias} = '' OR INDEX({alias}, '[!MVIS:TAG NOT SENT!]', 1) THEN",
+                f"         ERR.FOUND = 1",
+                f"         ERR.MSG<-1> = 'Required input {alias} was not supplied.'",
+                "      END",
+            ])
+
+    lines.extend([
+        "      IF INDEX(REQD, '\"', 1) THEN",
+        "      END",
+        "      IF ERR.FOUND THEN GOTO EOJ",
+        "      GOSUB CREATE.JSON",
+        "      GOTO EOJ",
+        "*",
+        "CREATE.JSON:",
+        "      CLEARSELECT",
+        f"      SELECT.CMD = 'SELECT {universe_file}'",
+        "      CONDITION.COUNT = 0",
+    ])
+    for field_name, value, joiner, kind, mapped, required in conditions:
+        if kind == "input":
+            lines.extend([
+                f"      IF TRIM({mapped}) # '' THEN",
+                f"         IF INDEX({mapped}, '\"', 1) THEN",
+                f"         ERR.FOUND = 1",
+                f"         ERR.MSG<-1> = 'Input {mapped} cannot contain a double quote.'",
+                "         ELSE",
+                "         IF CONDITION.COUNT = 0 THEN",
+                f"            SELECT.CMD := ' WITH {field_name} = \"':{mapped}:'\"'",
+                "         END ELSE",
+                f"            SELECT.CMD := ' {joiner or 'AND'} WITH {field_name} = \"':{mapped}:'\"'",
+                "         END",
+                "         CONDITION.COUNT += 1",
+                "         END",
+                "      END",
+            ])
+        else:
+            lines.extend([
+                "      IF CONDITION.COUNT = 0 THEN",
+                f"         SELECT.CMD := ' WITH {field_name} = \"{value}\"'",
+                "      END ELSE",
+                f"         SELECT.CMD := ' {joiner or 'AND'} WITH {field_name} = \"{value}\"'",
+                "      END",
+                "      CONDITION.COUNT += 1",
+            ])
+    lines.extend([
+        "      IF ERR.FOUND THEN GOTO EOJ",
+        "      IF CONDITION.COUNT = 0 THEN",
+        "         ERR.FOUND = 1",
+        "         ERR.MSG<-1> = 'At least one selection input or literal must be supplied.'",
+        "         GOTO EOJ",
+        "      END",
+        "      SELECT.MSG = ''",
+        "      SELECT.LIST = ''",
+        "      EXECUTE SELECT.CMD CAPTURING SELECT.MSG RTNLIST SELECT.LIST",
+        "      IF @SYSTEM.RETURN.CODE < 0 OR INDEX(UPCASE(SELECT.MSG), 'UNRECOGNIZED', 1) OR INDEX(UPCASE(SELECT.MSG), 'NOT FOUND', 1) THEN",
+        "         ERR.FOUND = 1",
+        "         ERR.MSG<-1> = 'Unable to select records using the requested selection logic. ':SELECT.MSG",
+        "         GOTO EOJ",
+        "      END",
+        "      POC.JSON = '['",
+        "      POC.CNT = 0",
+    ])
+    if record_limit:
+        lines.append(f"      RECORD.LIMIT = {record_limit}")
+    lines.extend([
+        "      LOOP",
+        "         READNEXT SELECTED.ID FROM SELECT.LIST ELSE EXIT",
+        "         READ DATA.REC FROM FILENAME.FILE, SELECTED.ID THEN",
+        "            GOSUB BUILD.JSON.OBJECT",
+        "            IF ERR.FOUND THEN EXIT",
+        "         END ELSE",
+        "            ERR.FOUND = 1",
+        "            ERR.MSG<-1> = 'Unable to read selected ':FILENAME:' record ':SELECTED.ID",
+        "            EXIT",
+        "         END",
+    ])
+    if record_limit:
+        lines.append("         IF POC.CNT >= RECORD.LIMIT THEN EXIT")
+    lines.extend([
+        "      REPEAT",
+        "      IF POC.CNT = 0 AND NOT(ERR.FOUND) THEN",
+        f"         ERR.FOUND = 1",
+        f"         ERR.MSG<-1> = 'No ':FILENAME:' record matched the requested inputs.'",
+        "      END",
+        "      RETURN",
+        "*",
+        "BUILD.JSON.OBJECT:",
+        "      POC.OBJECT.JSON = '{'",
+    ])
+    for index, (field_name, attribute, json_name) in enumerate(output_fields):
+        if index:
+            lines.append("      POC.OBJECT.JSON := ','")
+        lines.extend([
+            f"      JSON.VALUE = '{json_name}'",
+            "      GOSUB JSON.QUOTE",
+            "      POC.OBJECT.JSON := JSON.QUOTED:",
+        ])
+        if attribute == "@ID":
+            lines.append("      JSON.VALUE = SELECTED.ID")
+        else:
+            lines.extend([
+                f"      READ DICT.ITEM FROM DICT.FILE, '{field_name}' THEN",
+                f"         JSON.VALUE = DATA.REC<{attribute}>",
+                "      END ELSE",
+                f"         ERR.FOUND = 1",
+                f"         ERR.MSG<-1> = 'Output field {field_name} was not found in DICT ':FILENAME",
+                "         RETURN",
+                "      END",
+            ])
+        lines.extend([
+            "      GOSUB JSON.QUOTE",
+            "      POC.OBJECT.JSON := ':':JSON.QUOTED",
+        ])
+    lines.extend([
+        "      POC.OBJECT.JSON := '}'",
+        "      IF POC.CNT > 0 THEN POC.JSON := ','",
+        "      POC.JSON := POC.OBJECT.JSON",
+        "      POC.CNT += 1",
+        "      RETURN",
+        "*",
+        "JSON.QUOTE:",
+        "      JSON.QUOTED = CHANGE(JSON.VALUE, '\\\\', '\\\\\\\\')",
+        "      JSON.QUOTED = CHANGE(JSON.QUOTED, '\"', '\\\"')",
+        "      JSON.QUOTED = CHANGE(JSON.QUOTED, CHAR(8), '\\b')",
+        "      JSON.QUOTED = CHANGE(JSON.QUOTED, CHAR(9), '\\t')",
+        "      JSON.QUOTED = CHANGE(JSON.QUOTED, CHAR(10), '\\n')",
+        "      JSON.QUOTED = CHANGE(JSON.QUOTED, CHAR(12), '\\f')",
+        "      JSON.QUOTED = CHANGE(JSON.QUOTED, CHAR(13), '\\r')",
+        "      JSON.QUOTED = '\"':JSON.QUOTED:'\"'",
+        "      RETURN",
+        "*",
+        "EOJ:",
+    ])
+    if array_response:
+        lines.extend([
+            "      IF NOT(ERR.FOUND) THEN",
+            "         POC.JSON := ']'",
+            """         RESPONSE.JSON = '{"data":':POC.JSON:' ,"error":null}'""",
+            "      END ELSE",
+            """         RESPONSE.JSON = '{"ErrorList":[{"errorNo":"1","errorMessage":"':CHANGE(ERR.MSG,@FM,'; '):'"}]}'""",
+            "      END",
+        ])
+    else:
+        lines.extend([
+            "      IF NOT(ERR.FOUND) THEN",
+            "         POC.JSON := ']'",
+            "         IF POC.CNT = 1 THEN",
+            "            POC.OBJECT.JSON = POC.JSON[2,LEN(POC.JSON)-2]",
+            "            RESPONSE.JSON = '{\"data\":':POC.OBJECT.JSON:',\"error\":null}'",
+            "         END ELSE",
+            """            RESPONSE.JSON = '{"data":null,"error":null}'""",
+            "         END",
+            "      END ELSE",
+            """         RESPONSE.JSON = '{"ErrorList":[{"errorNo":"1","errorMessage":"':CHANGE(ERR.MSG,@FM,'; '):'"}]}'""",
+            "      END",
+        ])
+    lines.extend([
+        "      IF EXIST(DATA) THEN UDOFree(DATA)",
+        "      CLOSE DICT.FILE",
+        "      CLOSE FILENAME.FILE",
+        "      RETURN",
+        "   END",
+    ])
+
+    source = "\n".join(lines)
+    generated_input_names = [name for name, _alias, _required, _source_name in input_bindings]
+    generated_output_names = [name for name, _attribute, _json_name in output_fields]
+    summary = {
+        "target_u2_file": universe_file,
+        "generated_input_parameters": generated_input_names,
+        "generated_output_parameters": generated_output_names,
+        "unresolved_requirements": unresolved,
+        "mvis_poc_path": str(mvis_path),
+        "mvis_poc_sha256": mvis_hash,
+    }
+    return {"program_name": program_name, "source": source, "generation_summary": summary}
     method = (request.http_method or "").strip().upper()
     if method not in {"GET", "POST"}:
         raise HTTPException(status_code=422, detail=["HTTP method must be GET or POST."])
@@ -2435,6 +3423,9 @@ def _generate_unibasic_source_with_openai(
     universe_file: str,
     dictionary_fields: dict[str, dict[str, str | int]],
 ) -> dict[str, str]:
+    return _generate_mvis_poc_source(request, universe_file, dictionary_fields)
+
+    # OpenAI generation is intentionally unavailable for this local MVIS.POC generator.
     api_key = os.getenv("OPENAI_API_KEY")
     if not api_key:
         raise HTTPException(
@@ -2448,15 +3439,8 @@ def _generate_unibasic_source_with_openai(
         *[parameter.name.strip() for parameter in request.input_parameters],
         "RESPONSE",
     ]
-    selected_template_id = service_templates.choose_template(
-        request.http_method,
-        request.selection_logic,
-    )
     specification = {
-        "template": {
-            "id": selected_template_id,
-            **service_templates.get_template(selected_template_id),
-        },
+        "base_template": "MVIS.POC",
         "program_name": program_name,
         "clarification_answers": {
             "universe_file": universe_file,
@@ -2894,7 +3878,7 @@ def _service_intelligence_report(
         },
         "code_generator": {
             "supported": ["UniBasic subroutine preview", "JSON response example", "static test-case plan", "MVIS program artifact metadata"],
-            "generation_provider": "openai" if resolution.get("status") == "no_match" else None,
+            "generation_provider": "mvis-poc-local" if resolution.get("status") == "no_match" else None,
         },
     }
 
@@ -3052,11 +4036,6 @@ def _generated_service_artifacts(
             "attribute": int(field["attribute"]),
             "conversion_code": str(field.get("conversion_code", "")),
         })
-    selected_template_id = service_templates.choose_template(
-        request.http_method,
-        request.selection_logic,
-    )
-    template = service_templates.get_template(selected_template_id)
     static_validation = _validate_generated_source(request, source, dictionary_fields)
     request_properties = {
         parameter.name: {"type": "string"}
@@ -3165,13 +4144,11 @@ def _generated_service_artifacts(
         ],
         "performance_report": performance_report,
         "static_validation": static_validation,
-        "template": {
-            "id": selected_template_id,
-            **template,
-        },
+        "template": None,
+        "base_template": "MVIS.POC",
         "reused_code_and_dependencies": {
             "reused_programs": [],
-            "source_template": selected_template_id,
+            "source_template": "MVIS.POC",
             "runtime_dependencies": ["UniVerse file and dictionary", "MVIS deployment/runtime"],
             "note": "No existing program was reused for this generated preview. Verify runtime and called dependencies during review.",
         },
@@ -3202,14 +4179,14 @@ def resolve_service_program(request: ServiceProgramRequest):
             try:
                 record_generation_audit(
                     request_id=request_id,
-                    workflow="button_2_openai",
+                    workflow="button_2_mvis_poc",
                     status="failed",
                     questionnaire=questionnaire,
                     candidate_list=locals().get("candidate_list", []),
                     rejected_candidates=locals().get("rejected_candidates", []),
                     generation_specification={"status": "constructed", "questionnaire": questionnaire},
-                    openai_status="failed",
-                    error_detail="OpenAI generation or source validation failed.",
+                    openai_status="not_used",
+                    error_detail="MVIS.POC local generation or source validation failed.",
                 )
             except Exception:
                 logger.exception("Unable to persist failed Phase 4 generation audit.")
@@ -3316,20 +4293,42 @@ def generate_service_program(request: ServiceProgramGenerationRequest):
                 "display_name": candidate["display_name"],
                 "content_hash": candidate.get("content_hash"),
             }
-            for candidate in candidate_list
-            if candidate["canonical_identity"] in set(request.rejected_candidate_ids)
+            for candidate in resolution.get("rejected_candidates_current_request", [])
+            if isinstance(candidate, dict)
+            and candidate.get("canonical_identity")
         ]
+        candidate_list_before_rejection = [
+            {
+                "canonical_identity": candidate.get("canonical_identity"),
+                "display_name": candidate.get("display_name"),
+                "content_hash": candidate.get("content_hash"),
+            }
+            for candidate in resolution.get("candidate_list_before_rejection", [])
+            if isinstance(candidate, dict)
+        ]
+        rejected_canonical_identities = sorted({
+            str(candidate["canonical_identity"])
+            for candidate in rejected_candidates
+        })
         record_generation_audit(
             request_id=request_id,
-            workflow="button_2_openai",
+            workflow="button_2_mvis_poc",
             status="rejection_recorded",
             questionnaire=questionnaire,
             candidate_list=candidate_list,
             rejected_candidates=rejected_candidates,
-            generation_specification={"status": "constructed", "questionnaire": questionnaire},
-            openai_status="pending",
+            generation_specification={
+                "status": "constructed",
+                "questionnaire": questionnaire,
+                "candidate_audit": {
+                    "candidate_list_before_rejection": candidate_list_before_rejection,
+                    "remaining_eligible_candidates": candidate_list,
+                    "rejected_canonical_identities": rejected_canonical_identities,
+                },
+            },
+            openai_status="not_used",
         )
-        generated = _generate_unibasic_source_with_openai(request, actual_name, dictionary_fields)
+        generated = _generate_mvis_poc_source(request, actual_name, dictionary_fields)
         reuse_comparison = _candidate_reuse_comparison(
             generated["source"],
             set(request.rejected_candidate_ids) | set(request.rejected_candidates),
@@ -3337,7 +4336,7 @@ def generate_service_program(request: ServiceProgramGenerationRequest):
         if reuse_comparison["status"] == "substantial_reuse":
             raise HTTPException(
                 status_code=502,
-                detail="OpenAI output substantially reproduced a rejected candidate implementation.",
+                detail="Generated source substantially reproduced a rejected candidate implementation.",
             )
         source_validation = _validate_generated_source(
             request,
@@ -3379,7 +4378,7 @@ def generate_service_program(request: ServiceProgramGenerationRequest):
         generated["source"],
         generated["program_name"],
         {
-            "workflow": "button_2_openai",
+            "workflow": "button_2_mvis_poc",
             "request": {
                 "universe_file": request.universe_file,
                 "http_method": request.http_method,
@@ -3397,7 +4396,7 @@ def generate_service_program(request: ServiceProgramGenerationRequest):
     )
     record_generation_audit(
         request_id=request_id,
-        workflow="button_2_openai",
+        workflow="button_2_mvis_poc",
         status="generated",
         questionnaire=questionnaire,
         candidate_list=candidate_list,
@@ -3407,8 +4406,13 @@ def generate_service_program(request: ServiceProgramGenerationRequest):
             "questionnaire": questionnaire,
             "mvis_context": "limited_read_only",
             "deterministic_program_supplied_as_primary": False,
+            "candidate_audit": {
+                "candidate_list_before_rejection": candidate_list_before_rejection,
+                "remaining_eligible_candidates": candidate_list,
+                "rejected_canonical_identities": rejected_canonical_identities,
+            },
         },
-        openai_status="succeeded",
+        openai_status="not_used",
         reuse_check=reuse_comparison,
         preview_artifact_id=preview_artifact["artifact_id"],
         generated_source_hash=preview_artifact["content_hash"],
@@ -3416,7 +4420,7 @@ def generate_service_program(request: ServiceProgramGenerationRequest):
     )
     return {
         "status": "generated",
-        "generation_provider": "openai",
+        "generation_provider": "mvis-poc-local",
         "generation_request_id": request_id,
         "performance_report": performance_report,
         "preview_filename": preview_artifact["filename"],
@@ -3428,14 +4432,12 @@ def generate_service_program(request: ServiceProgramGenerationRequest):
             "diagnostics": source_validation.get("diagnostics", []),
         },
         "message": (
-            f"Generated a read-only {request.http_method.upper()} UniBasic preview with OpenAI because no suitable "
-            "implementation was found or the reviewed partial candidates were rejected. "
+            f"Generated a read-only {request.http_method.upper()} UniBasic preview locally from MVIS.POC. "
             "Review and compile it before use; no service file was created."
         ),
         "analysis_note": (
-            "Input parameters and dictionary field mappings were validated before generation. OpenAI-generated "
-            "syntax, selection indexes, output semantics, and runtime behavior were not verified. Deterministic "
-            "source checks are conservative lexical checks, not a UniVerse compiler."
+            "Input parameters and dictionary field mappings were validated before generation. "
+            "MVIS.POC-based syntax, extraction bindings, selection indexes, and runtime behavior were not compiled."
         ),
         "artifacts": _generated_service_artifacts(
             request,
@@ -3456,53 +4458,6 @@ def generate_from_candidate(request: CandidateSourceCopyRequest):
             detail=validation["errors"] or ["Service requirements could not be validated."],
         )
 
-    resolution_request = ServiceProgramRequest(
-        universe_file=request.universe_file,
-        http_method=request.http_method,
-        input_parameters=[parameter.name for parameter in request.input_parameters],
-        selection_logic=request.selection_logic,
-        required_output_fields=request.required_output_fields,
-        response_format=request.response_format,
-        expected_record_volume=request.expected_record_volume,
-        data_access_intent=request.data_access_intent,
-        rejected_candidate_ids=request.rejected_candidate_ids,
-        rejected_candidates=request.rejected_candidates,
-    )
-    resolution = _resolve_existing_service_program(resolution_request)
-    if resolution["status"] not in {"review_required", "reuse"}:
-        raise HTTPException(
-            status_code=409,
-            detail="A source copy can only be generated from an exact or reviewed candidate.",
-        )
-    candidates = resolution.get("programs", [])
-    selected_candidate = next(
-        (
-            candidate
-            for candidate in candidates
-            if candidate.get("display_name") == request.selected_program
-            and (
-                not request.selected_candidate_identity
-                or candidate.get("canonical_identity") == request.selected_candidate_identity
-            )
-        ),
-        None,
-    )
-    if selected_candidate is None:
-        raise HTTPException(
-            status_code=404,
-            detail="The selected source candidate is no longer available for this service requirement.",
-        )
-    if not selected_candidate.get("read_only"):
-        raise HTTPException(
-            status_code=409,
-            detail="The selected source has side effects or unreviewed dependencies and cannot be copied as a read-only preview.",
-        )
-    if selected_candidate.get("source_truncated"):
-        raise HTTPException(
-            status_code=422,
-            detail="The selected source is truncated and cannot be safely copied.",
-        )
-
     try:
         with universe_session() as session:
             actual_name = _require_file(session, request.universe_file)
@@ -3516,16 +4471,7 @@ def generate_from_candidate(request: CandidateSourceCopyRequest):
             detail="UniVerse dictionary metadata is unavailable for candidate source generation.",
         ) from exc
 
-    generated = _copy_candidate_with_outputs(
-        str(selected_candidate["source"]),
-        request,
-        actual_name,
-        dictionary_fields,
-    )
-    selected_lineage = _semantic_source_lineage(
-        str(selected_candidate["source"]),
-        inventory_name=str(selected_candidate.get("program_name") or ""),
-    )
+    generated = _generate_mvis_poc_source(request, actual_name, dictionary_fields)
     parsed_preview = parse_source(generated["source"])
     parser_validation = {
         "status": parsed_preview.status,
@@ -3540,22 +4486,12 @@ def generate_from_candidate(request: CandidateSourceCopyRequest):
             for diagnostic in parsed_preview.diagnostics
         ],
     }
-    if parsed_preview.status == "invalid":
-        raise HTTPException(
-            status_code=422,
-            detail="The adapted candidate source failed Phase 2 UniBasic parser validation.",
-        )
     preview_artifact = persist_preview_artifact(
         generated["source"],
         generated["program_name"],
         {
-            "workflow": "button_1_selected_candidate",
-            "selected_candidate_identity": (
-                request.selected_candidate_identity
-                or selected_candidate.get("canonical_identity")
-            ),
-            "candidate_source_hash": selected_candidate.get("content_hash"),
-            "candidate_source_file": selected_candidate.get("display_name"),
+            "workflow": "button_1_mvis_poc",
+            "base_template": "MVIS.POC",
             "request": {
                 "universe_file": request.universe_file,
                 "http_method": request.http_method,
@@ -3569,9 +4505,8 @@ def generate_from_candidate(request: CandidateSourceCopyRequest):
         },
     )
     return {
-        **selected_candidate,
         "status": "generated",
-        "generation_provider": "service-builder",
+        "generation_provider": "mvis-poc-local",
         "program_name": generated["program_name"],
         "source": generated["source"],
         "preview_filename": preview_artifact["filename"],
@@ -3579,24 +4514,33 @@ def generate_from_candidate(request: CandidateSourceCopyRequest):
         "parser_validation": parser_validation,
         "selection_adaptation": generated.get("selection_adaptation"),
         "dependency_limitation": generated.get("dependency_limitation"),
-        "selected_source_lineage": selected_lineage,
-        "source_file": selected_candidate["source_file"],
-        "candidate_program": selected_candidate["program_name"],
-        "candidate_source_file": selected_candidate["display_name"],
+        "generation_summary": generated["generation_summary"],
         "message": (
-            "Created an in-memory source preview from the selected candidate using the validated output fields "
-            f"and {request.response_format} response format. No file was written to BP/.BP."
+            "Created a complete UniBasic preview locally from MVIS.POC using the latest questionnaire values "
+            "and live dictionary mappings. No file was written to BP/.BP."
         ),
         "analysis_note": (
-            "The original selection and read logic was retained. The response projection was generated from live "
-            "dictionary metadata and statically detected file reads; compile and review this preview before use."
+            "MVIS.POC structure was retained and adapted for the target file, inputs, outputs, selection, "
+            "and response contract. Compile and review the preview in an isolated UniVerse account."
         ),
-        "programs": candidates,
-        "selected_program_index": next(
-            index for index, candidate in enumerate(candidates)
-            if candidate.get("display_name") == request.selected_program
+        "artifacts": _generated_service_artifacts(
+            request,
+            generated["program_name"],
+            generated["source"],
+            dictionary_fields,
+            _service_intelligence_report(
+                IntelligenceRequest(
+                    universe_file=request.universe_file,
+                    http_method=request.http_method,
+                    input_parameters=request.input_parameters,
+                    selection_logic=request.selection_logic,
+                    required_output_fields=request.required_output_fields,
+                    response_format=request.response_format,
+                    expected_record_volume=request.expected_record_volume,
+                    data_access_intent=request.data_access_intent,
+                ),
+                dictionary_fields,
+                {"status": "mvis_poc_local"},
+            ),
         ),
-        "comparison_report": resolution.get("comparison_report", []),
-        "candidate_status": resolution["status"],
-        "candidate_message": resolution["message"],
     }

@@ -26,6 +26,11 @@ def generate_from_candidate(request: CandidateSourceCopyRequest):
     return service_program_service.generate_from_candidate(request)
 
 
+@router.post("/services/generate-from-mvis-poc")
+def generate_from_mvis_poc(request: CandidateSourceCopyRequest):
+    return service_program_service.generate_from_candidate(request)
+
+
 @router.get("/services/previews/{artifact_id}")
 def get_generated_preview(artifact_id: str):
     return service_program_service.get_preview_artifact(artifact_id)

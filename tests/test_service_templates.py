@@ -1,34 +1,67 @@
 # Confirms governance templates reject unsafe writes and pick the correct read-only template.
 import unittest
+from unittest.mock import patch
+from contextlib import nullcontext
 
 import main
 import service_templates
 
 
 class ServiceTemplateTests(unittest.TestCase):
-    # Select a read-only template from the HTTP method and selection predicate.
-    def test_selects_single_record_and_filter_get_templates(self):
-        self.assertEqual(
-            service_templates.choose_template("GET", "SELECT CUSTOMER WITH @ID = CUST.ID"),
-            "single_record_get",
-        )
-        self.assertEqual(
-            service_templates.choose_template("GET", "SELECT CUSTOMER WITH STATUS = ACTIVE"),
-            "filter_get",
-        )
+    # MVIS.POC is the only generation base and no template catalog remains.
+    def test_old_template_catalog_is_removed(self):
+        self.assertFalse(hasattr(service_templates, "SERVICE_TEMPLATES"))
+        self.assertFalse(hasattr(service_templates, "choose_template"))
+        self.assertFalse(hasattr(service_templates, "get_template"))
 
-    # Keep write and multi-file generation templates behind their safety gates.
-    def test_write_template_is_catalogued_but_gated(self):
-        template = service_templates.SERVICE_TEMPLATES[
-            service_templates.choose_template("POST", "SELECT CUSTOMER WITH @ID = CUST.ID")
-        ]
+    def test_button_1_direct_mvis_poc_path_uses_latest_values_and_persists_preview(self):
+        from api.services import service_programs
 
-        self.assertEqual(template["availability"], "gated")
-        self.assertIn("must not be used by the current read-only generator", template["guidance"])
-        self.assertEqual(
-            service_templates.SERVICE_TEMPLATES["multi_file_extraction"]["availability"],
-            "gated",
+        request = main.CandidateSourceCopyRequest(
+            universe_file="ORDERS",
+            http_method="POST",
+            input_parameters=[
+                main.InputParameter(name="ORDER_ID", required=True, sample_value="ORDER-ID"),
+            ],
+            selection_logic="SELECT ORDERS WITH @ID = ORDER_ID",
+            required_output_fields=["PHONE", "COUNTRY"],
+            response_format="JSON array",
+            expected_record_volume="Large — tens of thousands or more",
+            data_access_intent="no database updates",
+            selected_program="__MVIS_POC_LOCAL_GENERATION__",
         )
+        fields = {
+            "order_id": {"name": "@ID", "type": "ID", "attribute": 0, "conversion_code": ""},
+            "phone": {"name": "PHONE", "type": "D", "attribute": 3, "conversion_code": ""},
+            "country": {"name": "COUNTRY", "type": "D", "attribute": 4, "conversion_code": ""},
+        }
+
+        with (
+            patch.object(service_programs, "validate_catalog_request", return_value={"status": "valid", "errors": []}),
+            patch.object(service_programs, "universe_session", return_value=nullcontext(object())),
+            patch.object(service_programs, "_require_file", return_value="ORDERS"),
+            patch.object(service_programs, "_read_dictionary_fields", return_value=fields),
+        ):
+            result = service_programs.generate_from_candidate(request)
+
+        self.assertEqual(result["status"], "generated")
+        self.assertEqual(result["generation_provider"], "mvis-poc-local")
+        self.assertIn("Target U2 file: ORDERS", result["source"])
+        self.assertIn("HTTP method: POST", result["source"])
+        self.assertIn("ORDER_ID", result["source"])
+        self.assertIn("PHONE", result["source"])
+        self.assertIn("COUNTRY", result["source"])
+        self.assertIn("MVIS.POC", result["source"])
+        self.assertEqual(result["generation_summary"]["target_u2_file"], "ORDERS")
+        self.assertEqual(result["generation_summary"]["generated_input_parameters"], ["ORDER_ID"])
+        self.assertEqual(
+            result["generation_summary"]["generated_output_parameters"],
+            ["PHONE", "COUNTRY"],
+        )
+        artifact = service_programs.get_preview_artifact(
+            result["preview_artifact"]["artifact_id"]
+        )
+        self.assertEqual(artifact["source"], result["source"])
 
     # Block writes and report missing input checks in generated source.
     def test_read_only_validator_blocks_mutation_and_checks_standard_patterns(self):
@@ -129,7 +162,8 @@ ESCAPE.FIELD:*
             report,
         )
 
-        self.assertEqual(artifacts["template"]["id"], "single_record_get")
+        self.assertIsNone(artifacts["template"])
+        self.assertEqual(artifacts["base_template"], "MVIS.POC")
         self.assertEqual(artifacts["service_contract"]["input_mappings"][0]["dictionary_field"], "CUST.ID")
         self.assertEqual(artifacts["service_contract"]["output_mappings"][0]["json_property"], "name")
         self.assertNotIn("resource", artifacts["service_contract"])

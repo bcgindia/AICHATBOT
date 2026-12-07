@@ -10,6 +10,7 @@ from fastapi import HTTPException
 
 import main
 import search_index
+from api.routers import services as service_routes
 from api.services import catalog as catalog_service
 from api.services import intelligence as intelligence_service
 from api.services import service_programs
@@ -42,6 +43,76 @@ class ServiceDiscoveryTests(unittest.TestCase):
         library_path = self.account_root / library
         library_path.mkdir(parents=True, exist_ok=True)
         (library_path / name).write_text(source, encoding="utf-8")
+
+    @staticmethod
+    def selection_scenario_source() -> str:
+        return '''      SUBROUTINE CUSTOMER.GET(CUST.ID, RESPONSE)
+      OPEN CONFIG.FILE TO CONFIG.F
+      SELECT CONFIG.F WITH ITEM = "X" TO CONFIG.LIST
+      READNEXT CONFIG.ID FROM CONFIG.LIST ELSE RETURN
+      OPEN SEARCH.FILE TO SEARCH.F
+      SELECT SEARCH.F WITH KEY = "X" TO SEARCH.LIST
+      READNEXT SEARCH.ID FROM SEARCH.LIST ELSE RETURN
+      OPEN CUSTOMER TO CUSTOMER.FILE
+      SELECT CUSTOMER.FILE WITH STATUS = "A" BY CUSTOMER.ID TO CUSTOMER.LIST
+      READNEXT CUSTOMER.ID FROM CUSTOMER.LIST ELSE EXIT
+      READ CUSTOMER.REC FROM CUSTOMER.FILE, CUSTOMER.ID ELSE CONTINUE
+      IF CUSTOMER.ID = CUST.ID THEN
+         OUTPUT.FIELDS = ""
+         OUTPUT.FIELDS<1> = CUSTOMER.REC<1>
+         FIELD.NAMES<1> = "NAME"
+         RESPONSE = '{"data":null}'
+      END
+      RETURN
+END
+'''
+
+    @staticmethod
+    def score_candidate_source(
+        file_name: str = "CUSTOMER",
+        method: str = "GET",
+        input_name: str = "CUST.ID",
+        selection: str = "CUST.ID = CUST.ID",
+        output_name: str = "NAME",
+        response_format: str = "Single JSON object",
+        volume: str = "small",
+        access: str = "read",
+    ) -> str:
+        lines = [
+            f"      SUBROUTINE CANDIDATE({input_name}, RESPONSE)",
+            f"* MVIS {method} SERVICE",
+            f"      OPEN {file_name} TO F",
+        ]
+        selection_statement = f"      SELECT {file_name} WITH {selection}"
+        if volume == "large":
+            lines.extend([
+                selection_statement + " TO RESULT.LIST",
+                "      LOOP",
+                "         READNEXT REC.ID FROM RESULT.LIST ELSE EXIT",
+                "         READ REC FROM F, REC.ID ELSE CONTINUE",
+                "         COUNT = COUNT + 1",
+                "         MAX.RESULTS = 10000",
+                "         IF COUNT >= MAX.RESULTS THEN EXIT",
+                "      REPEAT",
+            ])
+        else:
+            lines.extend([
+                selection_statement,
+                f"      READ REC FROM F, {input_name} ELSE RETURN",
+            ])
+        lines.extend([
+            f"      {output_name} = REC<1>",
+            f'      FIELD.NAMES<1> = "{output_name}"',
+            (
+                "      RESPONSE = '{\"data\":[]}'"
+                if response_format == "JSON array"
+                else "      RESPONSE = '{\"data\":null}'"
+            ),
+        ])
+        if access == "write":
+            lines.append("      WRITE REC ON F")
+        lines.extend(["      RETURN", "END", ""])
+        return "\n".join(lines)
 
     def test_generic_directory_discovery_supports_bp_dot_bp_dot_o_and_case(self):
         self.write_source("ONE.PROGRAM", "SUBROUTINE ONE.PROGRAM\nRETURN\n", "BP")
@@ -165,6 +236,7 @@ class ServiceDiscoveryTests(unittest.TestCase):
 
     def test_response_volume_and_format_change_evidence_without_hardcoded_names(self):
         metadata = {
+            "name": "TEST.GET",
             "opened_files": ["CUSTOMER"],
             "input_parameters": ["CUST.ID"],
             "output_fields": {"NAME"},
@@ -172,7 +244,13 @@ class ServiceDiscoveryTests(unittest.TestCase):
             "side_effects": [],
             "called_programs": [],
         }
-        source = "SUBROUTINE TEST.CANDIDATE(CUST.ID)\nOPEN CUSTOMER TO F\nREADNEXT REC FROM F ELSE RETURN\nRESPONSE = NAME\n"
+        source = (
+            "SUBROUTINE TEST.CANDIDATE(CUST.ID)\n"
+            "OPEN CUSTOMER TO F\n"
+            "SELECT CUSTOMER WITH CUST.ID = CUST.ID TO CUSTOMER.LIST\n"
+            "READ REC FROM F, CUST.ID ELSE RETURN\n"
+            "RESPONSE = '{\"data\":null}'\n"
+        )
         single = service_programs._eight_input_evidence(
             self.request(response_format="Single JSON object", expected_record_volume="Small"),
             metadata,
@@ -188,7 +266,67 @@ class ServiceDiscoveryTests(unittest.TestCase):
         self.assertTrue(single["response_format"]["provided"])
         self.assertTrue(array["response_format"]["provided"])
         self.assertTrue(single["response_format"]["matched"])
-        self.assertTrue(array["expected_record_volume"]["matched"])
+        self.assertEqual(array["response_format"]["status"], "mismatch")
+        self.assertEqual(single["expected_record_volume"]["status"], "matched")
+        self.assertEqual(array["expected_record_volume"]["status"], "mismatch")
+
+    def test_evidence_distinguishes_unsupported_missing_and_mismatched_requirements(self):
+        metadata = {
+            "name": "TEST.GET",
+            "opened_files": ["CUSTOMER"],
+            "input_parameters": ["CUST.ID"],
+            "output_fields": {"NAME"},
+            "selection_statements": ["SELECT CUSTOMER WITH CUST.ID = CUST.ID"],
+            "side_effects": [],
+            "called_programs": [],
+        }
+        source = (
+            "SUBROUTINE TEST.GET(CUST.ID)\n"
+            "OPEN CUSTOMER TO F\n"
+            "SELECT CUSTOMER WITH CUST.ID = CUST.ID\n"
+            "READ REC FROM F, CUST.ID ELSE RETURN\n"
+            "RESPONSE = '{\"data\":null}'\n"
+        )
+        unsupported = service_programs._eight_input_evidence(
+            self.request(
+                http_method="PUT",
+                response_format="XML",
+                expected_record_volume="Unbounded",
+            ),
+            metadata,
+            source,
+            True,
+        )
+        self.assertEqual(unsupported["http_method"]["status"], "unsupported")
+        self.assertEqual(unsupported["response_format"]["status"], "unsupported")
+        self.assertEqual(unsupported["expected_record_volume"]["status"], "unsupported")
+
+        missing = service_programs._eight_input_evidence(
+            self.request(response_format="JSON array", expected_record_volume="Large"),
+            metadata,
+            source.replace(
+                "READ REC FROM F, CUST.ID ELSE RETURN\n",
+                "",
+            ).replace(
+                'RESPONSE = \'{"data":null}\'',
+                "RESPONSE = NAME",
+            ),
+            True,
+        )
+        self.assertEqual(missing["response_format"]["status"], "missing_evidence")
+        self.assertEqual(
+            missing["expected_record_volume"]["status"],
+            "missing_evidence",
+        )
+
+        mismatch = service_programs._eight_input_evidence(
+            self.request(response_format="JSON array", expected_record_volume="Large"),
+            metadata,
+            source,
+            True,
+        )
+        self.assertEqual(mismatch["response_format"]["status"], "mismatch")
+        self.assertEqual(mismatch["expected_record_volume"]["status"], "mismatch")
 
     def test_selected_lineage_and_dependency_limitations_are_preserved_in_preview(self):
         source = (
@@ -258,6 +396,212 @@ class ServiceDiscoveryTests(unittest.TestCase):
         self.assertIn("SELECT CUSTOMER WITH CUST.ID = CUST.ID", adapted)
         self.assertIn("AND SELECT.DATE = SELECT.DATE", adapted)
         self.assertNotIn('STATUS = "A"', adapted)
+
+    def test_selection_adapter_changes_only_customer_selection_and_preserves_lists(self):
+        source = self.selection_scenario_source()
+        adapted, report = service_programs._adapt_static_selection(
+            source,
+            "CUSTOMER",
+            "SELECT CUSTOMER WITH CUST.ID = CUST.ID",
+        )
+        original_lines = source.splitlines()
+        adapted_lines = adapted.splitlines()
+        changed = [
+            (before, after)
+            for before, after in zip(original_lines, adapted_lines)
+            if before != after
+        ]
+
+        self.assertEqual(report["status"], "implemented")
+        self.assertEqual(len(changed), 1)
+        self.assertIn("CUSTOMER.FILE WITH CUST.ID = CUST.ID", changed[0][1])
+        self.assertIn("BY CUSTOMER.ID", changed[0][1])
+        self.assertIn("TO CUSTOMER.LIST", changed[0][1])
+        for unchanged in (
+            'SELECT CONFIG.F WITH ITEM = "X" TO CONFIG.LIST',
+            "READNEXT CONFIG.ID FROM CONFIG.LIST ELSE RETURN",
+            'SELECT SEARCH.F WITH KEY = "X" TO SEARCH.LIST',
+            "READNEXT SEARCH.ID FROM SEARCH.LIST ELSE RETURN",
+            "READNEXT CUSTOMER.ID FROM CUSTOMER.LIST ELSE EXIT",
+            "READ CUSTOMER.REC FROM CUSTOMER.FILE, CUSTOMER.ID ELSE CONTINUE",
+            "IF CUSTOMER.ID = CUST.ID THEN",
+        ):
+            self.assertIn(unchanged, adapted)
+        self.assertEqual(service_programs.parse_source(adapted).status, "valid")
+
+    def test_selection_adapter_reports_unsupported_condition_without_changing_source(self):
+        source = self.selection_scenario_source()
+        adapted, report = service_programs._adapt_static_selection(
+            source,
+            "CUSTOMER",
+            "SELECT CUSTOMER WITH CUST.ID >= CUST.ID",
+        )
+
+        self.assertEqual(adapted, source)
+        self.assertEqual(report["status"], "unresolved")
+        self.assertIn("supported explicit condition form", report["reason"])
+
+    def test_button_one_generates_valid_candidate_preview_and_equal_download(self):
+        original_source = self.selection_scenario_source()
+        self.write_source("CUSTOMER.GET", original_source)
+        source_path = self.account_root / "BP" / "CUSTOMER.GET"
+        preview_directory = self.account_root / "previews"
+        dictionary_fields = {
+            "cust.id": {
+                "name": "CUST.ID",
+                "type": "D",
+                "attribute": 0,
+                "description": "",
+                "conversion_code": "",
+            },
+            "name": {
+                "name": "NAME",
+                "type": "D",
+                "attribute": 1,
+                "description": "",
+                "conversion_code": "",
+            },
+        }
+
+        @contextmanager
+        def fake_session():
+            yield object()
+
+        request = main.CandidateSourceCopyRequest(
+            universe_file="CUSTOMER",
+            http_method="GET",
+            input_parameters=[main.InputParameter(name="CUST.ID", required=True)],
+            selection_logic="SELECT CUSTOMER WITH CUST.ID = CUST.ID",
+            required_output_fields=["NAME"],
+            response_format="Single JSON object",
+            expected_record_volume="Small",
+            data_access_intent="Read-only",
+            selected_program="BP/CUSTOMER.GET",
+        )
+        with (
+            patch.object(service_programs, "universe_session", fake_session),
+            patch.object(service_programs, "_require_file", return_value="CUSTOMER"),
+            patch.object(service_programs, "_read_dictionary_fields", return_value=dictionary_fields),
+            patch.object(service_programs, "validate_catalog_request", return_value={"status": "valid", "errors": []}),
+            patch.object(service_programs, "_preview_directory", return_value=preview_directory),
+        ):
+            result = main.generate_from_candidate(request)
+            downloaded = service_routes.download_generated_preview(
+                result["preview_artifact"]["artifact_id"]
+            )
+
+        generated = result["source"]
+        self.assertEqual(result["status"], "generated")
+        self.assertEqual(result["parser_validation"]["status"], "valid")
+        self.assertEqual(result["parser_validation"]["diagnostics"], [])
+        self.assertEqual(downloaded.body.decode("utf-8"), generated)
+        self.assertIn(
+            "SELECT CUSTOMER.FILE WITH CUST.ID = CUST.ID BY CUSTOMER.ID TO CUSTOMER.LIST",
+            generated,
+        )
+        self.assertIn('SELECT CONFIG.F WITH ITEM = "X" TO CONFIG.LIST', generated)
+        self.assertIn('SELECT SEARCH.F WITH KEY = "X" TO SEARCH.LIST', generated)
+        self.assertIn("READNEXT CUSTOMER.ID FROM CUSTOMER.LIST ELSE EXIT", generated)
+        self.assertIn("READ CUSTOMER.REC FROM CUSTOMER.FILE, CUSTOMER.ID ELSE CONTINUE", generated)
+        self.assertIn('FIELD.NAMES<1> = "name"', generated)
+        self.assertIn("RESPONSE = '{\"data\":'", generated)
+        self.assertIn("ESCAPE.FIELD:", generated)
+        self.assertIn("CASE ONE.CHAR = CHAR(34)", generated)
+        self.assertIn("CASE ONE.CHAR = CHAR(92)", generated)
+        self.assertIn("CASE ONE.CHAR = CHAR(10)", generated)
+        self.assertIn("CASE ONE.CHAR = CHAR(13)", generated)
+        self.assertIn("CASE ONE.CHAR = CHAR(9)", generated)
+        self.assertIn("FIELD.VALUE = ESCAPED.VALUE", generated)
+        self.assertIn(
+            "ESCAPED.VALUE = ESCAPED.VALUE:CHAR(92):CHAR(34)",
+            generated,
+        )
+        self.assertIn(
+            'ESCAPED.VALUE = ESCAPED.VALUE:CHAR(92):"n"',
+            generated,
+        )
+        self.assertIn(
+            'ESCAPED.VALUE = ESCAPED.VALUE:CHAR(92):"r"',
+            generated,
+        )
+        self.assertIn(
+            'ESCAPED.VALUE = ESCAPED.VALUE:CHAR(92):"t"',
+            generated,
+        )
+        self.assertIn("ESCAPED.VALUE = ESCAPED.VALUE:ONE.CHAR", generated)
+        self.assertEqual(source_path.read_text(encoding="utf-8"), original_source)
+
+    def test_candidate_copy_rejects_missing_business_select_before_preview(self):
+        source = (
+            "SUBROUTINE CUSTOMER.NO.SELECT(CUST.ID, RESPONSE)\n"
+            "OPEN CUSTOMER TO CUSTOMER.FILE\n"
+            "READ REC FROM CUSTOMER.FILE, CUST.ID ELSE RETURN\n"
+            "RESPONSE = '{\"data\":null}'\n"
+            "RETURN\n"
+            "END\n"
+        )
+        request = main.CandidateSourceCopyRequest(
+            universe_file="CUSTOMER",
+            http_method="GET",
+            input_parameters=[main.InputParameter(name="CUST.ID", required=True)],
+            selection_logic="SELECT CUSTOMER WITH CUST.ID = CUST.ID",
+            required_output_fields=["NAME"],
+            response_format="Single JSON object",
+            expected_record_volume="Small",
+            data_access_intent="Read-only",
+            selected_program="BP/CUSTOMER.NO.SELECT",
+        )
+        with patch.object(service_programs, "persist_preview_artifact") as persist:
+            with self.assertRaises(HTTPException) as raised:
+                service_programs._copy_candidate_with_outputs(
+                    source,
+                    request,
+                    "CUSTOMER",
+                    {"name": {"name": "NAME", "type": "D", "attribute": 1}},
+                )
+        self.assertEqual(raised.exception.status_code, 422)
+        persist.assert_not_called()
+
+    def test_button_one_blocks_invalid_parser_result_before_preview_persistence(self):
+        source = self.selection_scenario_source()
+        self.write_source("CUSTOMER.GET", source)
+
+        @contextmanager
+        def fake_session():
+            yield object()
+
+        class InvalidParse:
+            status = "invalid"
+            diagnostics = []
+
+        request = main.CandidateSourceCopyRequest(
+            universe_file="CUSTOMER",
+            http_method="GET",
+            input_parameters=[main.InputParameter(name="CUST.ID", required=True)],
+            selection_logic="SELECT CUSTOMER WITH CUST.ID = CUST.ID",
+            required_output_fields=["NAME"],
+            response_format="Single JSON object",
+            expected_record_volume="Small",
+            data_access_intent="Read-only",
+            selected_program="BP/CUSTOMER.GET",
+        )
+        with (
+            patch.object(service_programs, "universe_session", fake_session),
+            patch.object(service_programs, "_require_file", return_value="CUSTOMER"),
+            patch.object(
+                service_programs,
+                "_read_dictionary_fields",
+                return_value={"name": {"name": "NAME", "type": "D", "attribute": 1}},
+            ),
+            patch.object(service_programs, "validate_catalog_request", return_value={"status": "valid", "errors": []}),
+            patch.object(service_programs, "parse_source", return_value=InvalidParse()),
+            patch.object(service_programs, "persist_preview_artifact") as persist,
+        ):
+            with self.assertRaises(HTTPException) as raised:
+                main.generate_from_candidate(request)
+
+        self.assertEqual(raised.exception.status_code, 422)
+        persist.assert_not_called()
 
     def test_rejection_validation_reports_unknown_candidate_identity(self):
         validation = service_programs._validate_rejection_inventory(
@@ -334,18 +678,25 @@ class ServiceDiscoveryTests(unittest.TestCase):
     # Match exact business logic without requiring a declared endpoint path.
     def test_preview_artifact_persists_outside_source_and_retrieves_exact_source(self):
         source = "SUBROUTINE PREVIEW.TEST(RESPONSE)\nRETURN\n"
-        artifact = service_programs.persist_preview_artifact(
-            source,
-            "PREVIEW.TEST",
-            {"workflow": "test", "candidate_identity": "test-id"},
-        )
-        retrieved = service_programs.get_preview_artifact(artifact["artifact_id"])
+        with TemporaryDirectory() as preview_root:
+            with patch.object(
+                service_programs,
+                "_preview_directory",
+                return_value=Path(preview_root),
+            ):
+                artifact = service_programs.persist_preview_artifact(
+                    source,
+                    "PREVIEW.TEST",
+                    {"workflow": "test", "candidate_identity": "test-id"},
+                )
+                retrieved = service_programs.get_preview_artifact(
+                    artifact["artifact_id"]
+                )
 
-        self.assertEqual(retrieved["source"], source)
-        self.assertEqual(retrieved["filename"], "PREVIEW.TEST.preview")
-        self.assertTrue(retrieved["source"])
-        preview_path = service_programs._preview_directory()
-        self.assertFalse(preview_path.is_relative_to(self.account_root))
+            self.assertEqual(retrieved["source"], source)
+            self.assertEqual(retrieved["filename"], "PREVIEW.TEST.preview")
+            self.assertTrue(retrieved["source"])
+            self.assertFalse(Path(preview_root).is_relative_to(self.account_root))
 
     def test_eight_input_evidence_includes_weights_for_every_input(self):
         evidence = service_programs._eight_input_evidence(
@@ -404,6 +755,149 @@ class ServiceDiscoveryTests(unittest.TestCase):
         self.assertIn("evidence", candidate)
         self.assertIn("response_format", candidate["evidence"])
         self.assertIn("expected_record_volume", candidate["evidence"])
+
+    def test_eight_input_changes_rank_source_candidates_by_each_dimension(self):
+        dimensions = [
+            (
+                "http_method",
+                {"method": "GET"},
+                {"method": "POST"},
+                {"http_method": "POST"},
+            ),
+            (
+                "input_parameters",
+                {"input_name": "CUST.ID"},
+                {"input_name": "SELECT.DATE"},
+                {"input_parameters": ["SELECT.DATE"]},
+            ),
+            (
+                "selection_logic",
+                {"selection": "CUST.ID = CUST.ID"},
+                {"selection": 'STATUS = "A"'},
+                {"selection_logic": 'SELECT CUSTOMER WITH STATUS = "A"'},
+            ),
+            (
+                "required_output_fields",
+                {"output_name": "NAME"},
+                {"output_name": "PHONE"},
+                {"required_output_fields": ["PHONE"]},
+            ),
+            (
+                "response_format",
+                {"response_format": "Single JSON object"},
+                {"response_format": "JSON array"},
+                {"response_format": "JSON array"},
+            ),
+            (
+                "expected_record_volume",
+                {"volume": "small"},
+                {"volume": "large"},
+                {"expected_record_volume": "Large — tens of thousands or more"},
+            ),
+            (
+                "data_access_intent",
+                {"access": "read"},
+                {"access": "write"},
+                {"data_access_intent": "Write/update"},
+            ),
+        ]
+        baseline_request = self.request(
+            response_format="Single JSON object",
+            expected_record_volume="Small — up to hundreds",
+        )
+
+        for dimension, matching, alternative, changed_request in dimensions:
+            with self.subTest(dimension=dimension), TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / "BP").mkdir()
+                for candidate_name, settings in (
+                    ("CANDIDATE.A", matching),
+                    ("CANDIDATE.B", alternative),
+                ):
+                    source = self.score_candidate_source(**settings)
+                    (root / "BP" / candidate_name).write_text(source, encoding="utf-8")
+                with patch.object(service_programs, "source_roots", lambda: [root]):
+                    before = service_programs._resolve_existing_service_program(
+                        baseline_request
+                    )
+                    changed_values = {
+                        "response_format": "Single JSON object",
+                        "expected_record_volume": "Small — up to hundreds",
+                    }
+                    changed_values.update(changed_request)
+                    after = service_programs._resolve_existing_service_program(
+                        self.request(**changed_values)
+                    )
+
+                before_order = [
+                    candidate["source_file"]
+                    for candidate in before["programs"]
+                ]
+                after_order = [
+                    candidate["source_file"]
+                    for candidate in after["programs"]
+                ]
+                before_scores = {
+                    candidate["source_file"]: candidate["score"]
+                    for candidate in before["programs"]
+                }
+                after_scores = {
+                    candidate["source_file"]: candidate["score"]
+                    for candidate in after["programs"]
+                }
+                self.assertEqual(before_order[0], "CANDIDATE.A")
+                self.assertEqual(after_order[0], "CANDIDATE.B")
+                self.assertGreater(before_scores["CANDIDATE.A"], before_scores["CANDIDATE.B"])
+                self.assertGreater(after_scores["CANDIDATE.B"], after_scores["CANDIDATE.A"])
+
+    def test_universe_file_change_selects_the_candidate_for_that_file(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "BP").mkdir()
+            customer_source = self.score_candidate_source(file_name="CUSTOMER")
+            (root / "BP" / "CUSTOMER.GET").write_text(
+                customer_source,
+                encoding="utf-8",
+            )
+            (root / "BP" / "LEAD.GET").write_text(
+                self.score_candidate_source(file_name="LEAD"),
+                encoding="utf-8",
+            )
+            with patch.object(service_programs, "source_roots", lambda: [root]):
+                customer = service_programs._resolve_existing_service_program(
+                    self.request()
+                )
+                lead = service_programs._resolve_existing_service_program(
+                    self.request(
+                        universe_file="LEAD",
+                        selection_logic="SELECT LEAD WITH CUST.ID = CUST.ID",
+                    )
+                )
+
+        self.assertEqual(customer["programs"][0]["source_file"], "CUSTOMER.GET")
+        self.assertEqual(lead["programs"][0]["source_file"], "LEAD.GET")
+        metadata = service_programs._program_source_metadata(
+            customer_source,
+            "CUSTOMER.GET",
+        )
+        customer_evidence = service_programs._eight_input_evidence(
+            self.request(selection_logic=None),
+            metadata,
+            customer_source,
+            False,
+        )
+        other_file_evidence = service_programs._eight_input_evidence(
+            self.request(universe_file="LEAD", selection_logic=None),
+            metadata,
+            customer_source,
+            False,
+        )
+        self.assertEqual(customer_evidence["universe_file"]["status"], "matched")
+        self.assertEqual(other_file_evidence["universe_file"]["status"], "mismatch")
+        self.assertGreater(
+            customer_evidence["eight_input_score"]["score_delta"],
+            other_file_evidence["eight_input_score"]["score_delta"],
+        )
 
     def test_openai_payload_uses_structured_specification_not_reference_source(self):
         request = main.ServiceProgramGenerationRequest(
@@ -471,11 +965,114 @@ class ServiceDiscoveryTests(unittest.TestCase):
             preview_artifact_id="preview-1",
             generated_source_hash="hash-1",
             parser_status="valid",
-            path=search_index.DEFAULT_CATALOG_PATH,
+            path=self.account_root / "audit-round-trip.sqlite3",
         )
         self.assertEqual(audit["request_id"], "test-request-1")
         self.assertEqual(audit["status"], "generated")
         self.assertEqual(audit["generation_specification"]["generation_boundary"], ["independent"])
+
+    def test_button_two_audits_all_four_rejections_and_keeps_scope_per_request(self):
+        source = self.selection_scenario_source()
+        for index in range(4):
+            self.write_source(f"CUSTOMER.CANDIDATE.{index}", source)
+
+        @contextmanager
+        def fake_session():
+            yield object()
+
+        dictionary_fields = {
+            "name": {
+                "name": "NAME",
+                "type": "D",
+                "attribute": 1,
+                "description": "",
+                "conversion_code": "",
+            },
+        }
+        audit_path = self.account_root / "audit.sqlite3"
+        preview_directory = self.account_root / "previews"
+        generation_request_values = {
+            "universe_file": "CUSTOMER",
+            "http_method": "GET",
+            "input_parameters": [main.InputParameter(name="CUST.ID", required=True)],
+            "selection_logic": "SELECT CUSTOMER WITH CUST.ID = CUST.ID",
+            "required_output_fields": ["NAME"],
+            "response_format": "Single JSON object",
+            "expected_record_volume": "Small — up to hundreds",
+            "data_access_intent": "Read-only",
+        }
+
+        with (
+            patch.object(service_programs, "universe_session", fake_session),
+            patch.object(service_programs, "_require_file", return_value="CUSTOMER"),
+            patch.object(service_programs, "_read_dictionary_fields", return_value=dictionary_fields),
+            patch.object(service_programs, "validate_catalog_request", return_value={"status": "valid", "errors": []}),
+            patch.object(service_programs, "_service_intelligence_report", return_value={}),
+            patch.object(
+                service_programs,
+                "_generate_unibasic_source_with_openai",
+                return_value={
+                    "program_name": "CUSTOMER.NEW.SERVICE",
+                    "source": "SUBROUTINE CUSTOMER.NEW.SERVICE(CUST.ID, RESPONSE)\nRETURN\nEND\n",
+                },
+            ) as mocked_generation,
+            patch.object(
+                service_programs,
+                "_candidate_reuse_comparison",
+                return_value={"status": "no_substantial_reuse", "matches": []},
+            ),
+            patch.object(
+                service_programs,
+                "_validate_generated_source",
+                return_value={"status": "valid", "checks": [], "diagnostics": []},
+            ),
+            patch.object(service_programs, "_preview_directory", return_value=preview_directory),
+            patch.object(search_index, "DEFAULT_CATALOG_PATH", audit_path),
+        ):
+            initial = service_programs._resolve_existing_service_program(self.request())
+            rejected_ids = [
+                candidate["canonical_identity"]
+                for candidate in initial["programs"]
+            ]
+            self.assertEqual(len(rejected_ids), 4)
+
+            request = main.ServiceProgramGenerationRequest(
+                **generation_request_values,
+                rejected_candidate_ids=rejected_ids,
+            )
+            result = main.generate_service_program(request)
+            audit = service_programs.get_generation_audit(
+                result["generation_request_id"]
+            )
+            fresh = service_programs._resolve_existing_service_program(self.request())
+
+        mocked_generation.assert_called_once()
+        self.assertEqual(result["status"], "generated")
+        self.assertEqual(audit["candidate_list"], [])
+        self.assertEqual(
+            {
+                item["canonical_identity"]
+                for item in audit["rejected_candidates"]
+            },
+            set(rejected_ids),
+        )
+        candidate_audit = audit["generation_specification"]["candidate_audit"]
+        self.assertEqual(
+            {
+                item["canonical_identity"]
+                for item in candidate_audit["candidate_list_before_rejection"]
+            },
+            set(rejected_ids),
+        )
+        self.assertEqual(candidate_audit["remaining_eligible_candidates"], [])
+        self.assertEqual(
+            set(candidate_audit["rejected_canonical_identities"]),
+            set(rejected_ids),
+        )
+        self.assertEqual(
+            {candidate["canonical_identity"] for candidate in fresh["programs"]},
+            set(rejected_ids),
+        )
 
     def test_exact_selected_identity_must_match_candidate_display_name(self):
         self.write_source(
@@ -579,7 +1176,7 @@ class ServiceDiscoveryTests(unittest.TestCase):
             "MVIS.DEMO.GET",
             """      SUBROUTINE MVIS.DEMO.GET(SELECT.DATE, RESPONSE)
       OPEN CUSTOMER TO CUSTOMER.FILE ELSE RETURN
-      SELECT CUSTOMER WITH DATE >= SELECT.DATE
+      SELECT CUSTOMER WITH DATE = SELECT.DATE
       READ CUSTOMER.REC FROM CUSTOMER.FILE, ROW.CUST.ID ELSE RETURN
       ROW.CUST.ID = CUST.ID
       DATE = CUSTOMER.REC<2>
@@ -647,7 +1244,7 @@ END
             universe_file="CUSTOMER",
             http_method="GET",
             input_parameters=[main.InputParameter(name="SELECT.DATE", required=True)],
-            selection_logic="SELECT CUSTOMER WITH DATE >= SELECT.DATE",
+            selection_logic="SELECT CUSTOMER WITH DATE = SELECT.DATE",
             required_output_fields=["CUSTOMER_ID", "CUSTOMER_NAME", "COUNTRY"],
             response_format="Single JSON object",
             expected_record_volume="Small",
@@ -681,6 +1278,7 @@ END
     def test_candidate_copy_inserts_output_fields_when_source_has_no_projection_marker(self):
         source = """      SUBROUTINE MVIS.DEMO.GET(SELECT.DATE, RESPONSE)
       OPEN CUSTOMER TO CUSTOMER.FILE
+      SELECT CUSTOMER WITH DATE = SELECT.DATE
       READ CUSTOMER.REC FROM CUSTOMER.FILE, CUSTOMER.ID ELSE RETURN
       RESPONSE = '{"data":null}'
       RETURN
@@ -690,7 +1288,7 @@ END
             universe_file="CUSTOMER",
             http_method="GET",
             input_parameters=[main.InputParameter(name="SELECT.DATE", required=True)],
-            selection_logic="SELECT CUSTOMER WITH DATE >= SELECT.DATE",
+            selection_logic="SELECT CUSTOMER WITH DATE = SELECT.DATE",
             required_output_fields=["CUSTOMER_ID", "CUSTOMER_NAME", "COUNTRY"],
             response_format="Single JSON object",
             expected_record_volume="Small",
@@ -721,6 +1319,7 @@ END
     def test_candidate_copy_replaces_input_parameters_and_selects_read_by_requested_id(self):
         source = """      SUBROUTINE MVIS.DEMO.GET(OLD.ID, RESPONSE)
       OPEN CUSTOMER TO CUSTOMER.FILE
+      SELECT CUSTOMER WITH CUST.ID = CUST.ID
       READ CUSTOMER.REC FROM CUSTOMER.FILE, OLD.ID ELSE RETURN
       READ AUDIT.REC FROM CUSTOMER.FILE, AUDIT.ID ELSE RETURN
       OUTPUT.FIELDS = ""
@@ -783,6 +1382,7 @@ END
     def test_candidate_copy_preserves_existing_requested_parameter_names(self):
         source = """      SUBROUTINE MVIS.DEMO.GET(SELECT.DATE, RESPONSE)
       OPEN CUSTOMER TO CUSTOMER.FILE
+      SELECT CUSTOMER WITH CUST.ID = CUST.ID
       READ CUSTOMER.REC FROM CUSTOMER.FILE, CUST.ID ELSE RETURN
       RESPONSE = '{"data":null}'
       RETURN
@@ -822,6 +1422,7 @@ END
     def test_candidate_copy_signature_contains_exactly_requested_inputs(self):
         source = """      SUBROUTINE MVIS.DEMO.GET(CUST.ID, SELECT.DATE, RESPONSE)
       OPEN CUSTOMER TO CUSTOMER.FILE
+      SELECT CUSTOMER WITH CUST.ID = CUST.ID
       READ CUSTOMER.REC FROM CUSTOMER.FILE, CUST.ID ELSE RETURN
       ROW.CUST.ID = CUST.ID
       READ CUSTOMER.REC FROM CUSTOMER.FILE, MATCH.CUST.ID ELSE RETURN
@@ -884,6 +1485,7 @@ END
     def test_candidate_copy_prefers_direct_input_read_over_derived_input_read(self):
         source = """      SUBROUTINE MVIS.DEMO.GET(CUST.ID, SELECT.DATE, RESPONSE)
       OPEN CUSTOMER TO CUSTOMER.FILE
+      SELECT CUSTOMER WITH CUST.ID = CUST.ID
       READ CUSTOMER.REC FROM CUSTOMER.FILE, CUST.ID ELSE RETURN
       MATCH.CUST.ID = CUST.ID
       READ CUSTOMER.REC FROM CUSTOMER.FILE, MATCH.CUST.ID ELSE RETURN
@@ -992,7 +1594,7 @@ END
     def test_candidate_copy_builds_array_response_inside_selected_read_loop(self):
         source = """      SUBROUTINE LEAD.EXTRACT(SELECT.DATE, RESPONSE)
       OPEN LEAD TO LEAD.FILE
-      SELECT LEAD WITH CREATED.DATE >= SELECT.DATE
+      SELECT LEAD WITH CREATED.DATE = SELECT.DATE
       LOOP
          READNEXT RECORD.ID FROM SELECT.LIST ELSE EXIT
          READ LEAD.REC FROM LEAD.FILE, RECORD.ID ELSE CONTINUE
@@ -1008,7 +1610,7 @@ END
             universe_file="LEAD",
             http_method="GET",
             input_parameters=[main.InputParameter(name="SELECT.DATE", required=True)],
-            selection_logic="SELECT LEAD WITH CREATED.DATE >= SELECT.DATE",
+            selection_logic="SELECT LEAD WITH CREATED.DATE = SELECT.DATE",
             required_output_fields=["LEAD_ID"],
             response_format="JSON array",
             expected_record_volume="Small",
@@ -1336,6 +1938,11 @@ END
             patch.object(service_programs, "universe_session", fake_session),
             patch.object(service_programs, "_require_file", side_effect=lambda _session, name: name),
             patch.object(service_programs, "_read_dictionary_fields", return_value={}),
+            patch.object(
+                service_programs,
+                "_preview_directory",
+                return_value=self.account_root / "previews",
+            ),
             patch.object(
                 service_programs,
                 "_generate_unibasic_source_with_openai",

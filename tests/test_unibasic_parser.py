@@ -171,6 +171,48 @@ def test_dynamic_array_commas_do_not_split_call_arguments():
     assert call.attributes["arguments"] == ["REC < 1 , 2 >", "OUTPUT"]
 
 
+def test_parser_supports_universe_substring_references():
+    result = parse_source(
+        "PROGRAM ESCAPE\n"
+        "ONE.CHAR = FIELD.VALUE[CHAR.NO, 1]\n"
+    )
+
+    assert result.status == "valid"
+    expression = result.program.body[0].expression
+    assert expression.kind == "substring_reference"
+    assert [child.value for child in expression.children] == [
+        "FIELD.VALUE",
+        "CHAR.NO",
+        "1",
+    ]
+
+
+def test_parser_rejects_malformed_substring_references():
+    for expression, diagnostic_code in (
+        ("FIELD.VALUE[CHAR.NO", "UNCLOSED_SUBSTRING_REFERENCE"),
+        ("FIELD.VALUE[CHAR.NO]", "MALFORMED_SUBSTRING_REFERENCE"),
+        ("FIELD.VALUE[CHAR.NO,]", "MALFORMED_SUBSTRING_REFERENCE"),
+    ):
+        result = parse_source(f"PROGRAM ESCAPE\nONE.CHAR = {expression}\n")
+
+        assert result.status == "invalid"
+        assert diagnostic_code in {item.code for item in result.diagnostics}
+
+
+def test_substring_assignment_preserves_parameter_write_evidence():
+    parsed = parse_source(
+        "SUBROUTINE UPDATE(TEXT)\n"
+        "TEXT[1, 1] = \"X\"\n"
+    )
+    model = analyze(parsed)
+    text_parameter = next(fact for fact in model.inputs if fact.value == "TEXT")
+
+    assert parsed.status == "valid"
+    assert text_parameter.details["read_count"] == 0
+    assert text_parameter.details["write_count"] == 1
+    assert text_parameter.details["access"] == "write"
+
+
 def test_comment_during_continuation_is_reported_as_a_boundary():
     _, diagnostics = lex("VALUE = 1 +\n* separator\nVALUE = 2\n")
 

@@ -381,7 +381,7 @@ export function useServiceBuilder() {
     }
     if (resolution?.status !== 'no_match') return;
 
-    setProgramResolution({ status: 'generating', generation_provider: 'openai' });
+    setProgramResolution({ status: 'generating', generation_provider: 'mvis-poc-local' });
     try {
       // Request a new preview only after no existing candidate was found.
       const { data } = await api.post('/services/generate', {
@@ -446,7 +446,7 @@ export function useServiceBuilder() {
       return;
     }
     // Retain the reviewed candidate report while the new preview is requested.
-    setProgramResolution({ ...reviewedResolution, status: 'generating', generation_provider: 'openai' });
+    setProgramResolution({ ...reviewedResolution, status: 'generating', generation_provider: 'mvis-poc-local' });
     try {
       // Explicitly authorize a new implementation after candidate review.
       const { data } = await api.post('/services/generate', {
@@ -488,26 +488,35 @@ export function useServiceBuilder() {
 
   // Adapt the selected partial candidate to the requested output contract.
   const generateCandidateOutputCopy = async () => {
-    if (programResolution?.status !== 'review_required' || draftValidation?.status !== 'valid') return;
-    // Resolve the candidate selected in the comparison report.
-    const candidate = programResolution.programs?.[programResolution.selected_program_index ?? 0];
-    if (!candidate?.display_name) {
-      setProgramResolution({
-        ...programResolution,
-        status: 'error',
-        message: 'Select a source candidate before generating an output-specific copy.',
-      });
-      return;
-    }
+    if (!['review_required', 'reuse'].includes(programResolution?.status)) return;
 
-    let service;
-    try {
-      service = JSON.parse(effectiveDraftSpecification).service;
-    } catch {
+    // Button 1 always submits the live questionnaire values, never a stale/manual
+    // draft override or an earlier candidate-specific request.
+    const service = {
+      universe_file: requirements.file.trim() || null,
+      http_method: requirements.method || null,
+      input_parameters: inputParameters,
+      selection_logic: requirements.selectionLogic.trim() || null,
+      required_output_fields: outputFields,
+      expected_response_format: requirements.responseFormat || null,
+      expected_record_volume: requirements.expectedVolume.trim() || null,
+      data_access_intent: requirements.accessIntent || null,
+    };
+    const missing = [
+      ['UniVerse file', service.universe_file],
+      ['HTTP method', service.http_method],
+      ['Selection logic', service.selection_logic],
+      ['Required output fields', service.required_output_fields?.length],
+      ['Expected response format', service.expected_response_format],
+      ['Expected record volume', service.expected_record_volume],
+      ['Data access intent', service.data_access_intent],
+    ].filter(([, value]) => !value).map(([name]) => name);
+    if (missing.length) {
       setProgramResolution({
-        ...programResolution,
         status: 'error',
-        message: 'The draft specification is not valid JSON. Correct it and validate again before generating.',
+        message: `Cannot generate MVIS.POC source; missing latest questionnaire values: ${missing.join(', ')}.`,
+        source: '',
+        preview_artifact: null,
       });
       return;
     }
@@ -517,11 +526,13 @@ export function useServiceBuilder() {
     setProgramResolution({
       ...reviewedResolution,
       status: 'generating',
-      generation_provider: 'service-builder',
+      generation_provider: 'mvis-poc-local',
+      source: '',
+      preview_artifact: null,
     });
     try {
-      // Request a transformed preview based on the selected source candidate.
-      const { data } = await api.post('/services/generate-from-candidate', {
+      // Directly request local MVIS.POC generation. Candidate identity is omitted.
+      const { data } = await api.post('/services/generate-from-mvis-poc', {
         universe_file: service.universe_file,
         http_method: service.http_method,
         input_parameters: service.input_parameters,
@@ -530,8 +541,7 @@ export function useServiceBuilder() {
         response_format: service.expected_response_format,
         expected_record_volume: service.expected_record_volume,
         data_access_intent: service.data_access_intent,
-        selected_program: candidate.display_name,
-        selected_candidate_identity: candidate.canonical_identity,
+        selected_program: '__MVIS_POC_LOCAL_GENERATION__',
       });
       setProgramResolution(data);
     } catch (error) {
@@ -545,6 +555,8 @@ export function useServiceBuilder() {
           : typeof detail === 'string'
             ? detail
             : 'An output-specific source preview could not be generated from the selected candidate.',
+        source: '',
+        preview_artifact: null,
       });
     }
   };

@@ -79,17 +79,19 @@ export const parseList = (value) =>
 // Parse parameter names and required/optional annotations from the form.
 export const parseInputParameters = (value) =>
   parseList(value).map((parameter) => {
-    const requirementMatch = parameter.match(/\s*(?:\((required|optional)\)|:\s*(required|optional))$/i);
+    const mapping = parameter.match(/^\s*([^=]+?)\s*=\s*(.+?)\s*$/);
+    const left = (mapping?.[1] ?? parameter).trim();
+    const requirementMatch = left.match(
+      /\s*(?:\((required|optional)\)|:\s*(required|optional))$/i,
+    );
     const required = requirementMatch
       ? (requirementMatch[1] ?? requirementMatch[2]).toLowerCase() === 'required'
       : true;
-    const mapping = (requirementMatch
-      ? parameter.slice(0, requirementMatch.index)
-      : parameter).match(/^\s*([^=]+?)\s*=\s*(.+?)\s*$/);
+    const name = (requirementMatch
+      ? left.slice(0, requirementMatch.index)
+      : left).trim();
     return {
-      name: (mapping?.[1] ?? (requirementMatch
-        ? parameter.slice(0, requirementMatch.index)
-        : parameter)).trim(),
+      name,
       required,
       ...(mapping ? { sample_value: mapping[2].trim() } : {}),
     };

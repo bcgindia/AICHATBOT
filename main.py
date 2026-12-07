@@ -24,7 +24,6 @@ from api.services.intelligence import _enrich_inventory_dictionaries, analyze_se
 from api.services.service_programs import (
     _copy_candidate_with_outputs,
     _generate_unibasic_source,
-    _generate_unibasic_source_with_openai,
     _generated_service_artifacts,
     _interpret_record_id,
     _json_field_name,
@@ -44,7 +43,6 @@ from api.services.records import interpret_record_request as _interpret_record_r
 from api.services.health import health as _health_service
 import inventory as code_inventory
 import search_index
-import service_templates
 
 logger = logging.getLogger(__name__)
 PROJECT_ROOT = config.PROJECT_ROOT

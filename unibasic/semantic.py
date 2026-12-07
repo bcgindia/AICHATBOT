@@ -81,7 +81,7 @@ def _assignment_base_location(statement: Statement) -> tuple[int, int] | None:
     if target is None:
         return None
     base = target
-    if target.kind == "dynamic_array_reference" and target.children:
+    if target.kind in {"dynamic_array_reference", "substring_reference"} and target.children:
         base = target.children[0]
     if base.kind == "identifier":
         return base.location.line, base.location.column
