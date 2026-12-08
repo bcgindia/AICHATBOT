@@ -1,3 +1,6 @@
+import { useState } from 'react';
+import { flushSync } from 'react-dom';
+import api from '../api';
 import ChatPanel from './ChatPanel';
 import BuilderIntelligence from './BuilderIntelligence';
 
@@ -6,9 +9,73 @@ function ServiceBuilder({ builder }) {
     draftGenerated, draftValidation, programResolution, setProgramResolution,
     setDraftTextOverride, setDraftValidation, setIntelligenceReport,
     intelligenceReport, parsedDraft, effectiveDraftSpecification,
-    generateAfterCandidateReview, generateCandidateOutputCopy,
+    generateAfterCandidateReview, generateMvis001Source,
     clarificationAnswers, questions, repositorySearchState,
   } = builder;
+  const [lastDownloadedProgramIdentifier, setLastDownloadedProgramIdentifier] = useState('');
+  const [isDownloading, setIsDownloading] = useState(false);
+  const [downloadError, setDownloadError] = useState('');
+
+  const downloadSource = async () => {
+    const artifactId = programResolution?.preview_artifact?.artifact_id;
+    if (!programResolution?.source || !artifactId) {
+      setDownloadError('This source preview is not available for download.');
+      return;
+    }
+
+    setIsDownloading(true);
+    setDownloadError('');
+    try {
+      const { data: source, headers } = await api.get(
+        `/services/previews/${encodeURIComponent(artifactId)}/download`,
+        { responseType: 'text' },
+      );
+      if (typeof source !== 'string') {
+        throw new Error('The server returned an invalid source download.');
+      }
+
+      const isMvis001Download = programResolution.generation_provider === 'mvis001-local';
+      let downloadFilename;
+      if (isMvis001Download) {
+        const programIdentifier = headers['x-program-identifier'];
+        if (!/^MVIS\d{3,}$/.test(programIdentifier || '')) {
+          throw new Error('The server returned an invalid generated program download.');
+        }
+        flushSync(() => {
+          setProgramResolution((current) => (
+            current
+              ? { ...current, source, program_name: programIdentifier }
+              : current
+          ));
+          setLastDownloadedProgramIdentifier(programIdentifier);
+        });
+        downloadFilename = programIdentifier;
+      } else {
+        const disposition = headers['content-disposition'] || '';
+        const filename = /filename="?([^";]+)"?/i.exec(disposition);
+        downloadFilename = filename?.[1] || programResolution.preview_filename || 'unibasic-source.preview';
+      }
+
+      const blob = new Blob([source], { type: 'text/plain;charset=utf-8' });
+      const downloadUrl = URL.createObjectURL(blob);
+      const downloadLink = document.createElement('a');
+      downloadLink.href = downloadUrl;
+      downloadLink.download = downloadFilename;
+      document.body.appendChild(downloadLink);
+      downloadLink.click();
+      downloadLink.remove();
+      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      setDownloadError(
+        typeof detail === 'string'
+          ? detail
+          : error.message || 'The source download could not be prepared.',
+      );
+    } finally {
+      setIsDownloading(false);
+    }
+  };
 
   return (
     <main className="main-area" id="service-builder">
@@ -104,7 +171,9 @@ function ServiceBuilder({ builder }) {
                 <p className="program-resolution-note" role="status">
                   {programResolution.generation_provider === 'service-builder'
                     ? 'Generating an in-memory source copy with the requested outputs...'
-                    : 'Generating a new read-only UniBasic preview locally from MVIS.POC...'}
+                    : programResolution.generation_provider === 'mvis001-local'
+                      ? 'Generating a UniBasic preview from MVIS001...'
+                      : 'Generating a new read-only UniBasic preview locally from MVIS.POC...'}
                 </p>
               ) : programResolution ? (
                 <>
@@ -240,7 +309,7 @@ function ServiceBuilder({ builder }) {
                       <button
                         className="generate-button"
                         type="button"
-                        onClick={generateCandidateOutputCopy}
+                        onClick={generateMvis001Source}
                       >
                         Generate new source based on Input/Output fields
                       </button>
@@ -255,54 +324,35 @@ function ServiceBuilder({ builder }) {
                   )}
                   {programResolution.generation_provider && (
                     <p className="generator-attribution" role="status">
-                      Generated locally from MVIS.POC (not OpenAI).
+                      {programResolution.generation_provider === 'mvis001-local'
+                        ? 'Generated locally from MVIS001 (not OpenAI).'
+                        : 'Generated locally from MVIS.POC (not OpenAI).'}
                     </p>
                   )}
                   {programResolution.source && (
                     <>
-                      <button
-                        className="download-source-button"
-                        type="button"
-                        onClick={() => {
-                          if (!programResolution.source) return;
-                          const blob = new Blob([programResolution.source], {
-                            type: 'text/plain;charset=utf-8',
-                          });
-                          const downloadUrl = URL.createObjectURL(blob);
-                          const downloadLink = document.createElement('a');
-                          downloadLink.href = downloadUrl;
-                          downloadLink.download =
-                            programResolution.preview_artifact?.filename
-                            || programResolution.preview_filename
-                            || 'MVIS.POC.preview';
-                          document.body.appendChild(downloadLink);
-                          downloadLink.click();
-                          downloadLink.remove();
-                          window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
-                        }}
-                      >
-                        Download UniBasic source (.preview)
-                      </button>
-                      {programResolution.artifacts && (
+                      <div className="download-buttons">
                         <button
                           className="download-source-button"
                           type="button"
-                          onClick={() => {
-                            const packageBlob = new Blob(
-                              [JSON.stringify(programResolution.artifacts, null, 2)],
-                              { type: 'application/json;charset=utf-8' },
-                            );
-                            const packageUrl = URL.createObjectURL(packageBlob);
-                            const downloadLink = document.createElement('a');
-                            downloadLink.href = packageUrl;
-                            downloadLink.download = `${programResolution.artifacts.mvis_program_artifact.name}.package.json`;
-                            downloadLink.click();
-                            window.setTimeout(() => URL.revokeObjectURL(packageUrl), 1000);
-                          }}
+                          disabled={isDownloading}
+                          onClick={downloadSource}
                         >
-                          Download service package (.json)
+                          {isDownloading
+                            ? 'Preparing UniBasic download...'
+                            : `Download UniBasic source${programResolution.generation_provider === 'mvis001-local'
+                              && lastDownloadedProgramIdentifier
+                              ? `: ${lastDownloadedProgramIdentifier}`
+                              : ''}`}
                         </button>
-                      )}
+                        <button className="download-source-button" type="button">
+                          MVISDetailsJSON.ext
+                        </button>
+                        <button className="download-source-button" type="button">
+                          RESPONSE.MVIS
+                        </button>
+                      </div>
+                      {downloadError && <p role="alert">{downloadError}</p>}
                       <pre className="code-preview response-preview">{programResolution.source}</pre>
                       {programResolution.generation_summary && (
                         <pre className="code-preview">
@@ -312,48 +362,6 @@ function ServiceBuilder({ builder }) {
                             `Unresolved: ${programResolution.generation_summary.unresolved_requirements.join('; ') || 'None'}\n` +
                             `MVIS.POC SHA256: ${programResolution.generation_summary.mvis_poc_sha256}`}
                         </pre>
-                      )}
-                      {programResolution.artifacts && (
-                        <details className="intelligence-artifacts">
-                          <summary>Generated service package</summary>
-                          <strong>Service contract and parameter mappings</strong>
-                          <pre className="code-preview">
-                            {JSON.stringify(programResolution.artifacts.service_contract, null, 2)}
-                          </pre>
-                          <strong>JSON response example</strong>
-                          <pre className="code-preview">
-                            {JSON.stringify(programResolution.artifacts.json_response_example, null, 2)}
-                          </pre>
-                          <strong>Static test plan</strong>
-                          <ul>
-                            {programResolution.artifacts.test_cases.map((testCase) => (
-                              <li key={testCase.name}>
-                                <strong>{testCase.name}</strong>
-                                <span>{testCase.expected}</span>
-                              </li>
-                            ))}
-                          </ul>
-                          <strong>MVIS.POC base and static validation</strong>
-                          <pre className="code-preview">
-                            {JSON.stringify({
-                              base_template: programResolution.artifacts.base_template,
-                              validation: programResolution.artifacts.static_validation,
-                            }, null, 2)}
-                          </pre>
-                          <strong>Performance report</strong>
-                          <pre className="code-preview">
-                            {JSON.stringify(programResolution.artifacts.performance_report, null, 2)}
-                          </pre>
-                          <strong>Reused code, dependencies, deployment, and rollback</strong>
-                          <pre className="code-preview">
-                            {JSON.stringify({
-                              reused_code_and_dependencies: programResolution.artifacts.reused_code_and_dependencies,
-                              deployment_instructions: programResolution.artifacts.deployment_instructions,
-                              rollback_steps: programResolution.artifacts.rollback_steps,
-                            }, null, 2)}
-                          </pre>
-                          <p>{programResolution.artifacts.mvis_program_artifact.message}</p>
-                        </details>
                       )}
                     </>
                   )}
@@ -369,8 +377,9 @@ function ServiceBuilder({ builder }) {
                   <p>
                     GET inputs are intended for query parameters; POST inputs are intended for a JSON request
                     body. This app generates a UniBasic subroutine preview only—it does not expose or run an
-                    HTTP endpoint. If no suitable source candidate exists, or you review and reject partial
-                    candidates, MVIS.POC generates the preview locally.
+                    HTTP endpoint. If no suitable source candidate exists, MVIS001 generates the preview
+                    locally from the embedded template. Reviewing and rejecting partial candidates remains a
+                    separate workflow.
                   </p>
                 </div>
               )}

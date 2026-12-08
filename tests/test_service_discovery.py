@@ -1948,7 +1948,6 @@ END
                 "_generate_unibasic_source_with_openai",
                 return_value={"program_name": "MVIS.GEN.CUSTOMER.POST", "source": "SUBROUTINE GENERATED"},
             ),
-            patch.object(service_programs, "_generated_service_artifacts", return_value={}),
         ):
             with self.assertRaises(HTTPException) as raised:
                 main.generate_service_program(request)

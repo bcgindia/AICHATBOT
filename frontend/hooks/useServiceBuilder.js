@@ -381,39 +381,33 @@ export function useServiceBuilder() {
     }
     if (resolution?.status !== 'no_match') return;
 
-    setProgramResolution({ status: 'generating', generation_provider: 'mvis-poc-local' });
+    setProgramResolution({ status: 'generating', generation_provider: 'mvis001-local' });
     try {
-      // Request a new preview only after no existing candidate was found.
-      const { data } = await api.post('/services/generate', {
-        universe_file: service.universe_file,
-        http_method: service.http_method,
-        input_parameters: service.input_parameters,
-        selection_logic: service.selection_logic,
-        required_output_fields: service.required_output_fields,
-        response_format: service.expected_response_format,
-        expected_record_volume: service.expected_record_volume,
-        data_access_intent: service.data_access_intent,
+      // Generate the no-match preview from the embedded MVIS001 template.
+      const { data } = await api.post('/services/generate-from-mvis001', {
+        universe_file: requirements.file.trim(),
+        input_parameters: parseInputParameters(requirements.inputParameters)
+          .map(({ name }) => name),
+        required_output_fields: outputFields,
       });
       setProgramResolution({
         ...data,
         candidate_status: resolution.status,
-        candidate_program: resolution.program_name,
         candidate_message: resolution.message,
       });
     } catch (error) {
-      // Extract generation failure details for the resolution status.
+      // Extract generation failure details for the MVIS001 preview.
       const detail = error.response?.data?.detail;
       setProgramResolution({
         status: 'error',
-        program_name: 'UniBasic generation failed',
+        program_name: 'MVIS001 generation failed',
         candidate_status: resolution.status,
-        candidate_program: resolution.program_name,
         candidate_message: resolution.message,
         message: Array.isArray(detail)
           ? detail.join(' ')
           : typeof detail === 'string'
             ? detail
-            : 'The specification was validated, but the UniBasic program could not be generated.',
+            : 'The specification was validated, but an MVIS001 preview could not be generated.',
       });
     }
   };
@@ -486,35 +480,15 @@ export function useServiceBuilder() {
     }
   };
 
-  // Adapt the selected partial candidate to the requested output contract.
-  const generateCandidateOutputCopy = async () => {
+  // Generate a preview from the fixed MVIS001 template and current questionnaire values.
+  const generateMvis001Source = async () => {
     if (!['review_required', 'reuse'].includes(programResolution?.status)) return;
 
-    // Button 1 always submits the live questionnaire values, never a stale/manual
-    // draft override or an earlier candidate-specific request.
-    const service = {
-      universe_file: requirements.file.trim() || null,
-      http_method: requirements.method || null,
-      input_parameters: inputParameters,
-      selection_logic: requirements.selectionLogic.trim() || null,
-      required_output_fields: outputFields,
-      expected_response_format: requirements.responseFormat || null,
-      expected_record_volume: requirements.expectedVolume.trim() || null,
-      data_access_intent: requirements.accessIntent || null,
-    };
-    const missing = [
-      ['UniVerse file', service.universe_file],
-      ['HTTP method', service.http_method],
-      ['Selection logic', service.selection_logic],
-      ['Required output fields', service.required_output_fields?.length],
-      ['Expected response format', service.expected_response_format],
-      ['Expected record volume', service.expected_record_volume],
-      ['Data access intent', service.data_access_intent],
-    ].filter(([, value]) => !value).map(([name]) => name);
-    if (missing.length) {
+    const universeFile = requirements.file.trim();
+    if (!universeFile) {
       setProgramResolution({
         status: 'error',
-        message: `Cannot generate MVIS.POC source; missing latest questionnaire values: ${missing.join(', ')}.`,
+        message: 'Cannot generate from MVIS001 without the current UniVerse filename.',
         source: '',
         preview_artifact: null,
       });
@@ -526,22 +500,16 @@ export function useServiceBuilder() {
     setProgramResolution({
       ...reviewedResolution,
       status: 'generating',
-      generation_provider: 'mvis-poc-local',
+      generation_provider: 'mvis001-local',
       source: '',
       preview_artifact: null,
     });
     try {
-      // Directly request local MVIS.POC generation. Candidate identity is omitted.
-      const { data } = await api.post('/services/generate-from-mvis-poc', {
-        universe_file: service.universe_file,
-        http_method: service.http_method,
-        input_parameters: service.input_parameters,
-        selection_logic: service.selection_logic,
-        required_output_fields: service.required_output_fields,
-        response_format: service.expected_response_format,
-        expected_record_volume: service.expected_record_volume,
-        data_access_intent: service.data_access_intent,
-        selected_program: '__MVIS_POC_LOCAL_GENERATION__',
+      const { data } = await api.post('/services/generate-from-mvis001', {
+        universe_file: universeFile,
+        input_parameters: parseInputParameters(requirements.inputParameters)
+          .map(({ name }) => name),
+        required_output_fields: outputFields,
       });
       setProgramResolution(data);
     } catch (error) {
@@ -554,7 +522,7 @@ export function useServiceBuilder() {
           ? detail.join(' ')
           : typeof detail === 'string'
             ? detail
-            : 'An output-specific source preview could not be generated from the selected candidate.',
+            : 'A source preview could not be generated from MVIS001.',
         source: '',
         preview_artifact: null,
       });
@@ -572,6 +540,6 @@ export function useServiceBuilder() {
     clarificationAnswers, currentQuestion, allAnswersCaptured, currentCatalogFields,
     catalogFieldsLoading, outputFields, inputParameters, draftSpecification,
     effectiveDraftSpecification, parsedDraft, sendMessage, restartQuestionnaire,
-    generateDraft, generateAfterCandidateReview, generateCandidateOutputCopy,
+    generateDraft, generateAfterCandidateReview, generateMvis001Source,
   };
 }

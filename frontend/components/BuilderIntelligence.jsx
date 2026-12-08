@@ -349,13 +349,6 @@ function BuilderIntelligence({
           <details>
             <summary>D. Code generator</summary>
             <p>Available: {intelligenceReport.code_generator.supported.join(', ')}.</p>
-            {programResolution?.artifacts?.mvis_program_artifact && (
-              <p>
-                MVIS artifact: {programResolution.artifacts.mvis_program_artifact.name}
-                {' · '}
-                {programResolution.artifacts.mvis_program_artifact.persisted ? 'saved' : 'preview only'}
-              </p>
-            )}
           </details>
         </div>
       ) : (

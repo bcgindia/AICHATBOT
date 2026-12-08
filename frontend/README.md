@@ -75,16 +75,13 @@ physical dictionary fields or record IDs. It does not write a source file,
 compile or execute the result, verify query indexes, or generate database
 updates. Review and test the source before use.
 
-For a reviewed partial candidate, **Generate new source based on output
-fields** creates an in-memory copy using the requested input parameters and
-dictionary-backed output fields, then displays that source in **Response
-preview**. The copied subroutine signature contains exactly the requested
-input parameters followed by `RESPONSE`; source inputs omitted from the new
-signature are not retained as formal parameters. Reads into the same record
-variable can be treated as one output source, with the existing record-ID
-projection preserved when it is statically traceable. If reads cannot be
-matched unambiguously to requested outputs or a record ID, generation stops
-instead of guessing.
+For a reviewed partial candidate, **Generate new source based on Input/Output
+fields** uses the built-in [`api/templates/MVIS001.bas`](../api/templates/MVIS001.bas)
+source as its sole template. It updates only the output-field list,
+input-parameter list, and UniVerse filename. The rest of the template remains
+unchanged during generation. A globally shared identifier is allocated from
+the existing SQLite catalog only when the download response is prepared; that
+identifier is applied to the program identity and download filename.
 
 ## Test a deployed MVIS service
 

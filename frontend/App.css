@@ -719,6 +719,13 @@
   background: #f7f8fd;
 }
 
+.download-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .download-source-button {
   align-self: flex-start;
   margin: 8px 0;
@@ -920,8 +927,7 @@
   margin: 6px 0 0;
 }
 
-.intelligence-grid details,
-.intelligence-artifacts {
+.intelligence-grid details {
   padding: 9px 10px;
   border: 1px solid #e3e7ef;
   border-radius: 7px;
@@ -931,20 +937,17 @@
   line-height: 1.5;
 }
 
-.intelligence-grid summary,
-.intelligence-artifacts summary {
+.intelligence-grid summary {
   color: #354055;
   font-weight: 700;
   cursor: pointer;
 }
 
-.intelligence-grid p,
-.intelligence-artifacts p {
+.intelligence-grid p {
   margin: 6px 0 0;
 }
 
-.intelligence-grid ul,
-.intelligence-artifacts ul {
+.intelligence-grid ul {
   display: grid;
   gap: 5px;
   max-height: 180px;
@@ -958,21 +961,17 @@
   overflow: visible;
 }
 
-.intelligence-grid li,
-.intelligence-artifacts li {
+.intelligence-grid li {
   padding-left: 2px;
 }
 
 .intelligence-grid li strong,
-.intelligence-grid li span,
-.intelligence-artifacts li strong,
-.intelligence-artifacts li span {
+.intelligence-grid li span {
   display: block;
   overflow-wrap: anywhere;
 }
 
-.intelligence-grid li span,
-.intelligence-artifacts li span {
+.intelligence-grid li span {
   color: #788397;
 }
 
@@ -1162,20 +1161,6 @@
   padding: 9px 10px;
   font-family: SFMono-Regular, Consolas, Liberation Mono, monospace;
   line-height: 1.5;
-}
-
-.intelligence-artifacts {
-  margin: 8px 0;
-}
-
-.intelligence-artifacts > strong {
-  display: block;
-  margin-top: 8px;
-  color: #424d61;
-}
-
-.intelligence-artifacts .code-preview {
-  max-height: 180px;
 }
 
 .workspace-details {

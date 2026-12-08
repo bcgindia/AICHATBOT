@@ -35,7 +35,7 @@ class ApiRouteRegressionTests(unittest.TestCase):
             ("POST", "/services/resolve"): "ServiceProgramRequest",
             ("POST", "/services/generate"): "ServiceProgramGenerationRequest",
             ("POST", "/services/generate-from-candidate"): "CandidateSourceCopyRequest",
-            ("POST", "/services/generate-from-mvis-poc"): "CandidateSourceCopyRequest",
+            ("POST", "/services/generate-from-mvis001"): "Mvis001SourceGenerationRequest",
             ("GET", "/services/previews/{artifact_id}"): None,
             ("GET", "/services/previews/{artifact_id}/download"): None,
             ("GET", "/services/generation-audit/{request_id}"): None,

@@ -841,9 +841,15 @@ def _rebuild_program_vector_terms(connection: sqlite3.Connection) -> None:
 
 @contextmanager
 # Ensure each catalog transaction is committed or rolled back by the context manager.
-def _database(path: Path | None = None) -> Iterator[sqlite3.Connection]:
+def _database(
+    path: Path | None = None,
+    *,
+    immediate: bool = False,
+) -> Iterator[sqlite3.Connection]:
     connection = _connect(path)
     try:
+        if immediate:
+            connection.execute("BEGIN IMMEDIATE")
         _remove_legacy_endpoint_catalog(connection)
         yield connection
         connection.commit()

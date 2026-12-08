@@ -24,7 +24,6 @@ from api.services.intelligence import _enrich_inventory_dictionaries, analyze_se
 from api.services.service_programs import (
     _copy_candidate_with_outputs,
     _generate_unibasic_source,
-    _generated_service_artifacts,
     _interpret_record_id,
     _json_field_name,
     _normalize_program_name,
@@ -59,6 +58,7 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Content-Disposition", "X-Program-Identifier"],
 )
 for api_router in (health.router, catalog.router, intelligence.router, services.router, records.router):
     app.include_router(api_router)

@@ -10,6 +10,7 @@ from urllib.request import Request as UrlRequest, urlopen
 
 import uopy
 from fastapi import HTTPException
+from fastapi.responses import PlainTextResponse
 
 import inventory as code_inventory
 import service_templates
@@ -22,10 +23,221 @@ from api.core.universe import require_file as _require_file
 from api.core.universe import universe_session
 from api.models.common import InputParameter
 from api.models.intelligence import IntelligenceRequest
-from api.models.services import CandidateSourceCopyRequest, ServiceProgramGenerationRequest, ServiceProgramRequest
+from api.models.services import (
+    CandidateSourceCopyRequest,
+    Mvis001SourceGenerationRequest,
+    ServiceProgramGenerationRequest,
+    ServiceProgramRequest,
+)
 from api.services.catalog import validate_catalog_request
 
 logger = logging.getLogger(__name__)
+
+_EMBEDDED_MVIS001_TEMPLATE_PATH = Path(__file__).resolve().parents[1] / "templates" / "MVIS001.bas"
+
+
+def _read_embedded_mvis001_source() -> tuple[str, str]:
+    try:
+        with _EMBEDDED_MVIS001_TEMPLATE_PATH.open("r", encoding="utf-8", newline="") as template_file:
+            source = template_file.read()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="The embedded MVIS001 template is unavailable or unreadable.",
+        ) from exc
+    if not source:
+        raise HTTPException(status_code=503, detail="The embedded MVIS001 template is empty.")
+    return source, hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+def _adapt_mvis001_source(
+    source: str,
+    universe_file: str,
+    input_parameters: list[str],
+    required_output_fields: list[str],
+) -> str:
+    def checked_names(values: list[str], description: str) -> list[str]:
+        names = [value.strip() for value in values]
+        if any(not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", value) for value in names):
+            raise HTTPException(
+                status_code=422,
+                detail=f"{description} must contain valid UniVerse names.",
+            )
+        return names
+
+    file_name = checked_names([universe_file], "UniVerse filename")[0]
+    input_names = checked_names(input_parameters, "Input parameters")
+    output_names = checked_names(required_output_fields, "Required output fields")
+    newline = "\r\n" if "\r\n" in source else "\n"
+
+    def replace_field_section(
+        current_source: str,
+        field: str,
+        values: list[str],
+    ) -> str:
+        pattern = re.compile(
+            rf"(?m)^[ \t]*{re.escape(field)} = ''\r?\n"
+            rf"(?:[ \t]*{re.escape(field)}<\d+> = '[^\r\n]*'\r?\n)*"
+        )
+        assignments = [f"      {field} = ''"]
+        assignments.extend(
+            f"      {field}<{index}> = '{value}'"
+            for index, value in enumerate(values, start=1)
+        )
+        replacement = newline.join(assignments) + newline
+        replaced, count = pattern.subn(lambda _match: replacement, current_source)
+        if count != 1:
+            raise HTTPException(
+                status_code=503,
+                detail=f"MVIS001 template does not contain exactly one supported {field} section.",
+            )
+        return replaced
+
+    adapted = replace_field_section(
+        source,
+        "OUTPUT.FIELD.NAMES",
+        output_names,
+    )
+    adapted = replace_field_section(
+        adapted,
+        "INPUT.FIELD.NAMES",
+        input_names,
+    )
+    filename_pattern = re.compile(
+        r"(?m)^([ \t]*FILENAME = )'CUSTOMER'(?=\r?$)"
+    )
+    adapted, count = filename_pattern.subn(
+        lambda match: f"{match.group(1)}'{file_name}'",
+        adapted,
+    )
+    if count != 1:
+        raise HTTPException(
+            status_code=503,
+            detail="MVIS001 template does not contain exactly one supported FILENAME assignment.",
+        )
+    return adapted
+
+
+def generate_from_mvis001(request: Mvis001SourceGenerationRequest) -> dict[str, object]:
+    template_source, template_hash = _read_embedded_mvis001_source()
+    source = _adapt_mvis001_source(
+        template_source,
+        request.universe_file,
+        request.input_parameters,
+        request.required_output_fields,
+    )
+    preview_artifact = persist_preview_artifact(
+        source,
+        "MVIS001",
+        {
+            "workflow": "button_1_mvis001",
+            "base_template": "MVIS001",
+            "template_source": "api/templates/MVIS001.bas",
+            "template_sha256": template_hash,
+        },
+    )
+    return {
+        "status": "generated",
+        "generation_provider": "mvis001-local",
+        "program_name": "MVIS001 preview",
+        "source": source,
+        "preview_filename": preview_artifact["filename"],
+        "preview_artifact": preview_artifact,
+        "message": "Generated a read-only source preview from MVIS001. No UniVerse source or business data was changed.",
+    }
+
+
+def _replace_mvis001_program_identifier(source: str, identifier: str) -> str:
+    replacements = (
+        (
+            re.compile(
+                r"(?m)^([ \t]*\*[ \t]*Program[ \t]*:[ \t]*)MVIS\.POC([ \t]*\*)(?=\r?$)"
+            ),
+            lambda match: f"{match.group(1)}{identifier}{match.group(2)}",
+            "program comment",
+        ),
+        (
+            re.compile(r"(?m)^([ \t]*SUBROUTINE[ \t]+)MVIS\.POC(?=[ \t]*\()"),
+            lambda match: f"{match.group(1)}{identifier}",
+            "subroutine declaration",
+        ),
+        (
+            re.compile(r"(?m)^([ \t]*PGM\.NAME[ \t]*=[ \t]*)'MVIS\.POC'([ \t]*)(?=\r?$)"),
+            lambda match: f"{match.group(1)}'{identifier}'{match.group(2)}",
+            "PGM.NAME assignment",
+        ),
+    )
+    updated = source
+    for pattern, replacement, description in replacements:
+        updated, count = pattern.subn(replacement, updated)
+        if count != 1:
+            raise HTTPException(
+                status_code=503,
+                detail=f"Embedded MVIS001 source must contain exactly one {description}.",
+            )
+    return updated
+
+
+def prepare_preview_download(artifact_id: str) -> PlainTextResponse:
+    artifact = get_preview_artifact(artifact_id)
+    if not isinstance(artifact.get("source"), str):
+        raise HTTPException(status_code=503, detail="Preview source is unavailable.")
+    if not (
+        isinstance(artifact.get("provenance"), dict)
+        and artifact["provenance"].get("workflow") == "button_1_mvis001"
+    ):
+        return PlainTextResponse(
+            artifact["source"],
+            media_type="text/plain",
+            headers={
+                "Content-Disposition": f'attachment; filename="{artifact["filename"]}"',
+            },
+        )
+
+    with search_index._database(immediate=True) as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS program_download_sequences (
+                sequence_name TEXT PRIMARY KEY,
+                next_value INTEGER NOT NULL CHECK (next_value > 0)
+            )
+            """
+        )
+        connection.execute(
+            """
+            INSERT OR IGNORE INTO program_download_sequences(sequence_name, next_value)
+            VALUES ('mvis', 1)
+            """
+        )
+        row = connection.execute(
+            "SELECT next_value FROM program_download_sequences WHERE sequence_name = 'mvis'"
+        ).fetchone()
+        if row is None:
+            raise HTTPException(status_code=503, detail="Unable to allocate a program identifier.")
+
+        sequence = int(row["next_value"])
+        identifier = f"MVIS{sequence:03d}"
+        source = _replace_mvis001_program_identifier(artifact["source"], identifier)
+        response = PlainTextResponse(
+            source,
+            media_type="text/plain",
+            headers={
+                "Content-Disposition": f'attachment; filename="{identifier}"',
+                "X-Program-Identifier": identifier,
+            },
+        )
+        cursor = connection.execute(
+            """
+            UPDATE program_download_sequences
+            SET next_value = ?
+            WHERE sequence_name = 'mvis' AND next_value = ?
+            """,
+            (sequence + 1, sequence),
+        )
+        if cursor.rowcount != 1:
+            raise HTTPException(status_code=503, detail="Unable to persist the program identifier.")
+
+    return response
 
 
 def _read_mvis_poc_source() -> tuple[Path, str, str]:
@@ -3877,7 +4089,7 @@ def _service_intelligence_report(
             },
         },
         "code_generator": {
-            "supported": ["UniBasic subroutine preview", "JSON response example", "static test-case plan", "MVIS program artifact metadata"],
+            "supported": ["UniBasic subroutine preview"],
             "generation_provider": "mvis-poc-local" if resolution.get("status") == "no_match" else None,
         },
     }
@@ -3981,194 +4193,6 @@ def _validate_generated_source(
         sorted(set(date_fields), key=str.casefold),
         {name: attribute for name, attribute in output_fields},
     )
-
-# Package the source preview with its contract, examples, validation, and deployment guidance.
-def _generated_service_artifacts(
-    request: ServiceProgramGenerationRequest,
-    program_name: str,
-    source: str,
-    dictionary_fields: dict[str, dict[str, str | int]],
-    performance_report: dict[str, object],
-) -> dict[str, object]:
-    output_record = {
-        _json_field_name(
-            "@ID" if name.strip().casefold() == "@id"
-            else str(dictionary_fields[name.strip().casefold()]["name"])
-        ): ""
-        for name in request.required_output_fields
-    }
-    is_array = request.response_format == "JSON array"
-    response_example = {
-        "data": [output_record] if is_array else output_record,
-        "error": None,
-    }
-    sample_inputs = {
-        parameter.name: parameter.sample_value or f"<{parameter.name}>"
-        for parameter in request.input_parameters
-    }
-    required_inputs = [
-        parameter.name for parameter in request.input_parameters if parameter.required
-    ]
-    input_mappings = []
-    for parameter in request.input_parameters:
-        field = dictionary_fields.get(parameter.name.strip().casefold())
-        input_mappings.append({
-            "parameter": parameter.name,
-            "required": parameter.required,
-            "sample_value": parameter.sample_value,
-            "dictionary_field": str(field["name"]) if field else None,
-            "attribute": int(field["attribute"]) if field else None,
-            "type": str(field["type"]) if field else None,
-        })
-    output_mappings = []
-    schema_properties: dict[str, dict[str, str]] = {}
-    for name in request.required_output_fields:
-        field = dictionary_fields[name.strip().casefold()]
-        actual_name = str(field["name"])
-        json_name = _json_field_name(actual_name)
-        field_type = str(field["type"])
-        schema_properties[json_name] = {"type": "string"}
-        output_mappings.append({
-            "request_field": name,
-            "json_property": json_name,
-            "dictionary_field": actual_name,
-            "type": field_type,
-            "attribute": int(field["attribute"]),
-            "conversion_code": str(field.get("conversion_code", "")),
-        })
-    static_validation = _validate_generated_source(request, source, dictionary_fields)
-    request_properties = {
-        parameter.name: {"type": "string"}
-        for parameter in request.input_parameters
-    }
-    request_required = [
-        parameter.name for parameter in request.input_parameters if parameter.required
-    ]
-    response_data_schema: dict[str, object]
-    if is_array:
-        response_data_schema = {
-            "type": "array",
-            "items": {"type": "object", "properties": schema_properties, "additionalProperties": False},
-        }
-    else:
-        response_data_schema = {
-            "oneOf": [
-                {"type": "object", "properties": schema_properties, "additionalProperties": False},
-                {"type": "null"},
-            ]
-        }
-    output_shape = {
-        "type": "object",
-        "properties": {
-            "data": response_data_schema,
-            "error": {"type": ["string", "null"]},
-        },
-        "required": ["data", "error"],
-        "additionalProperties": False,
-    }
-
-    return {
-        "json_response_example": response_example,
-        "service_contract": {
-            "http_method": request.http_method.upper(),
-            "universe_file": request.universe_file,
-            "selection_logic": request.selection_logic,
-            "response_format": request.response_format,
-            "input_mappings": input_mappings,
-            "output_mappings": output_mappings,
-            "draft_request_schema": {
-                "type": "object",
-                "properties": request_properties,
-                "required": request_required,
-                "additionalProperties": False,
-            },
-            "draft_response_schema": output_shape,
-        },
-        "example_request": {
-            "method": request.http_method.upper(),
-            "query_parameters" if request.http_method.upper() == "GET" else "json_body": sample_inputs,
-        },
-        "test_cases": [
-            {
-                "name": "Valid request returns requested fields",
-                "inputs": sample_inputs,
-                "expected": "HTTP success; response data contains the requested output fields.",
-                "category": "unit",
-            },
-            *[
-                {
-                    "name": f"Missing required input: {name}",
-                    "inputs": {key: value for key, value in sample_inputs.items() if key != name},
-                    "expected": f"Validation error identifies required input {name}.",
-                    "category": "edge",
-                }
-                for name in required_inputs
-            ],
-            {
-                "name": "All optional inputs omitted",
-                "inputs": {
-                    parameter.name: sample_inputs[parameter.name]
-                    for parameter in request.input_parameters if parameter.required
-                },
-                "expected": "Optional inputs may be omitted without being treated as required.",
-                "category": "edge",
-            },
-            {
-                "name": "No records match selection",
-                "inputs": sample_inputs,
-                "expected": (
-                    '{"data":[],"error":"No record exists"}'
-                    if is_array
-                    else '{"data":null,"error":"No record exists"}'
-                ),
-                "category": "integration",
-            },
-            {
-                "name": "JSON-special output characters are escaped",
-                "inputs": sample_inputs,
-                "expected": "Quotes, backslashes, tabs, carriage returns, and line feeds produce valid JSON.",
-                "category": "edge",
-            },
-            {
-                "name": "Unsafe selection input is rejected",
-                "inputs": {**sample_inputs, next(iter(sample_inputs), "input"): 'value"unsafe'},
-                "expected": "Validation error rejects characters outside the generated safe-input set.",
-                "category": "edge",
-            },
-            {
-                "name": "Representative-volume performance measurement",
-                "inputs": sample_inputs,
-                "expected": "Measure elapsed time, selected/returned records, reads, locks, and errors in an isolated test account.",
-                "category": "performance",
-            },
-        ],
-        "performance_report": performance_report,
-        "static_validation": static_validation,
-        "template": None,
-        "base_template": "MVIS.POC",
-        "reused_code_and_dependencies": {
-            "reused_programs": [],
-            "source_template": "MVIS.POC",
-            "runtime_dependencies": ["UniVerse file and dictionary", "MVIS deployment/runtime"],
-            "note": "No existing program was reused for this generated preview. Verify runtime and called dependencies during review.",
-        },
-        "deployment_instructions": [
-            "Review the generated source, contract, mappings, and static-validation findings.",
-            "Compile and execute in an isolated non-production UniVerse test account; this application does not compile or install source.",
-            "Deploy only through the approved MVIS release process after tests and security/business review pass.",
-        ],
-        "rollback_steps": [
-            "Disable or withdraw the deployed MVIS route using the environment's approved release procedure.",
-            "Restore the prior service version from the deployment artifact or source control.",
-            "For this application preview, no UniVerse source or data was changed; there is nothing to roll back here.",
-        ],
-        "mvis_program_artifact": {
-            "name": program_name,
-            "content": source,
-            "persisted": False,
-            "message": "Preview artifact only; it has not been written to BP/.BP or compiled.",
-        },
-    }
 
 # Return all existing BP/.BP programs that match the requested inputs.
 def resolve_service_program(request: ServiceProgramRequest):
@@ -4439,13 +4463,6 @@ def generate_service_program(request: ServiceProgramGenerationRequest):
             "Input parameters and dictionary field mappings were validated before generation. "
             "MVIS.POC-based syntax, extraction bindings, selection indexes, and runtime behavior were not compiled."
         ),
-        "artifacts": _generated_service_artifacts(
-            request,
-            generated["program_name"],
-            generated["source"],
-            dictionary_fields,
-            performance_report,
-        ),
         **generated,
     }
 
@@ -4522,25 +4539,5 @@ def generate_from_candidate(request: CandidateSourceCopyRequest):
         "analysis_note": (
             "MVIS.POC structure was retained and adapted for the target file, inputs, outputs, selection, "
             "and response contract. Compile and review the preview in an isolated UniVerse account."
-        ),
-        "artifacts": _generated_service_artifacts(
-            request,
-            generated["program_name"],
-            generated["source"],
-            dictionary_fields,
-            _service_intelligence_report(
-                IntelligenceRequest(
-                    universe_file=request.universe_file,
-                    http_method=request.http_method,
-                    input_parameters=request.input_parameters,
-                    selection_logic=request.selection_logic,
-                    required_output_fields=request.required_output_fields,
-                    response_format=request.response_format,
-                    expected_record_volume=request.expected_record_volume,
-                    data_access_intent=request.data_access_intent,
-                ),
-                dictionary_fields,
-                {"status": "mvis_poc_local"},
-            ),
         ),
     }

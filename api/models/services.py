@@ -1,5 +1,5 @@
 # Request schemas for finding, generating, and adapting UniBasic service programs.
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from api.models.common import CatalogValidationRequest, InputParameter
 
@@ -34,3 +34,11 @@ class ServiceProgramGenerationRequest(CatalogValidationRequest):
 class CandidateSourceCopyRequest(ServiceProgramGenerationRequest):
     selected_program: str = Field(min_length=1, max_length=512)
     selected_candidate_identity: str | None = Field(default=None, max_length=128)
+
+
+class Mvis001SourceGenerationRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    universe_file: str = Field(min_length=1, max_length=128)
+    input_parameters: list[str] = Field(default_factory=list, max_length=30)
+    required_output_fields: list[str] = Field(default_factory=list, max_length=30)

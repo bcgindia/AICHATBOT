@@ -1,67 +1,132 @@
 # Confirms governance templates reject unsafe writes and pick the correct read-only template.
 import unittest
 from unittest.mock import patch
-from contextlib import nullcontext
+
+from pydantic import ValidationError
 
 import main
 import service_templates
 
 
 class ServiceTemplateTests(unittest.TestCase):
-    # MVIS.POC is the only generation base and no template catalog remains.
+    # Button 1 uses a fixed MVIS001 source rather than a selectable template.
     def test_old_template_catalog_is_removed(self):
         self.assertFalse(hasattr(service_templates, "SERVICE_TEMPLATES"))
         self.assertFalse(hasattr(service_templates, "choose_template"))
         self.assertFalse(hasattr(service_templates, "get_template"))
 
-    def test_button_1_direct_mvis_poc_path_uses_latest_values_and_persists_preview(self):
+    def test_mvis001_adapter_changes_only_dynamic_sections_and_handles_field_counts(self):
         from api.services import service_programs
 
-        request = main.CandidateSourceCopyRequest(
-            universe_file="ORDERS",
-            http_method="POST",
-            input_parameters=[
-                main.InputParameter(name="ORDER_ID", required=True, sample_value="ORDER-ID"),
-            ],
-            selection_logic="SELECT ORDERS WITH @ID = ORDER_ID",
-            required_output_fields=["PHONE", "COUNTRY"],
-            response_format="JSON array",
-            expected_record_volume="Large — tens of thousands or more",
-            data_access_intent="no database updates",
-            selected_program="__MVIS_POC_LOCAL_GENERATION__",
+        template = (
+            "* unchanged header\r\n"
+            "      OUTPUT.FIELD.NAMES = ''\r\n"
+            "      OUTPUT.FIELD.NAMES<1> = 'OLD.ONE'\r\n"
+            "      OUTPUT.FIELD.NAMES<2> = 'OLD.TWO'\r\n"
+            "      OUTPUT.FIELD.CNT = DCOUNT(OUTPUT.FIELD.NAMES, @AM)\r\n"
+            "      INPUT.FIELD.NAMES = ''\r\n"
+            "      INPUT.FIELD.NAMES<1> = 'OLD.INPUT'\r\n"
+            "      INPUT.FIELD.CNT = DCOUNT(INPUT.FIELD.NAMES, @AM)\r\n"
+            "      OUTPUT.FIELD.CNT = DCOUNT(OUTPUT.FIELD.NAMES, @AM)\r\n"
+            "      FILENAME = 'CUSTOMER'\r\n"
+            "      OPEN '', FILENAME TO TEMPFILE ELSE NOT.OPENED<-1> = FILENAME\r\n"
+            "      OPEN 'DICT', FILENAME TO DICT.FILE ELSE NOT.OPENED<-1> = 'DICT ':FILENAME\r\n"
+            "      KEEP.THIS.LOGIC = 1\r\n"
         )
-        fields = {
-            "order_id": {"name": "@ID", "type": "ID", "attribute": 0, "conversion_code": ""},
-            "phone": {"name": "PHONE", "type": "D", "attribute": 3, "conversion_code": ""},
-            "country": {"name": "COUNTRY", "type": "D", "attribute": 4, "conversion_code": ""},
-        }
 
-        with (
-            patch.object(service_programs, "validate_catalog_request", return_value={"status": "valid", "errors": []}),
-            patch.object(service_programs, "universe_session", return_value=nullcontext(object())),
-            patch.object(service_programs, "_require_file", return_value="ORDERS"),
-            patch.object(service_programs, "_read_dictionary_fields", return_value=fields),
-        ):
-            result = service_programs.generate_from_candidate(request)
-
-        self.assertEqual(result["status"], "generated")
-        self.assertEqual(result["generation_provider"], "mvis-poc-local")
-        self.assertIn("Target U2 file: ORDERS", result["source"])
-        self.assertIn("HTTP method: POST", result["source"])
-        self.assertIn("ORDER_ID", result["source"])
-        self.assertIn("PHONE", result["source"])
-        self.assertIn("COUNTRY", result["source"])
-        self.assertIn("MVIS.POC", result["source"])
-        self.assertEqual(result["generation_summary"]["target_u2_file"], "ORDERS")
-        self.assertEqual(result["generation_summary"]["generated_input_parameters"], ["ORDER_ID"])
-        self.assertEqual(
-            result["generation_summary"]["generated_output_parameters"],
+        first = service_programs._adapt_mvis001_source(
+            template,
+            "ORDERS",
+            ["ORDER_ID"],
             ["PHONE", "COUNTRY"],
         )
-        artifact = service_programs.get_preview_artifact(
-            result["preview_artifact"]["artifact_id"]
+        expected_first = (
+            "* unchanged header\r\n"
+            "      OUTPUT.FIELD.NAMES = ''\r\n"
+            "      OUTPUT.FIELD.NAMES<1> = 'PHONE'\r\n"
+            "      OUTPUT.FIELD.NAMES<2> = 'COUNTRY'\r\n"
+            "      OUTPUT.FIELD.CNT = DCOUNT(OUTPUT.FIELD.NAMES, @AM)\r\n"
+            "      INPUT.FIELD.NAMES = ''\r\n"
+            "      INPUT.FIELD.NAMES<1> = 'ORDER_ID'\r\n"
+            "      INPUT.FIELD.CNT = DCOUNT(INPUT.FIELD.NAMES, @AM)\r\n"
+            "      OUTPUT.FIELD.CNT = DCOUNT(OUTPUT.FIELD.NAMES, @AM)\r\n"
+            "      FILENAME = 'ORDERS'\r\n"
+            "      OPEN '', FILENAME TO TEMPFILE ELSE NOT.OPENED<-1> = FILENAME\r\n"
+            "      OPEN 'DICT', FILENAME TO DICT.FILE ELSE NOT.OPENED<-1> = 'DICT ':FILENAME\r\n"
+            "      KEEP.THIS.LOGIC = 1\r\n"
         )
-        self.assertEqual(artifact["source"], result["source"])
+        self.assertEqual(first, expected_first)
+
+        fewer_outputs = service_programs._adapt_mvis001_source(
+            template,
+            "INVOICES",
+            ["INVOICE_ID", "DATE"],
+            ["TOTAL"],
+        )
+        self.assertIn("OUTPUT.FIELD.NAMES<1> = 'TOTAL'\r\n", fewer_outputs)
+        self.assertNotIn("OUTPUT.FIELD.NAMES<2>", fewer_outputs)
+        self.assertIn("INPUT.FIELD.NAMES<2> = 'DATE'\r\n", fewer_outputs)
+        self.assertIn("FILENAME = 'INVOICES'\r\n", fewer_outputs)
+        empty_fields = service_programs._adapt_mvis001_source(
+            template,
+            "CUSTOMER",
+            [],
+            [],
+        )
+        self.assertIn("OUTPUT.FIELD.NAMES = ''\r\n", empty_fields)
+        self.assertNotIn("OUTPUT.FIELD.NAMES<1>", empty_fields)
+        self.assertNotIn("INPUT.FIELD.NAMES<1>", empty_fields)
+
+    def test_button_1_uses_only_mvis001_and_parameter_names_not_samples(self):
+        from api.models.services import Mvis001SourceGenerationRequest
+        from api.services import service_programs
+
+        template = (
+            "      OUTPUT.FIELD.NAMES = ''\n"
+            "      OUTPUT.FIELD.NAMES<1> = 'OLD'\n"
+            "      OUTPUT.FIELD.CNT = DCOUNT(OUTPUT.FIELD.NAMES, @AM)\n"
+            "      INPUT.FIELD.NAMES = ''\n"
+            "      INPUT.FIELD.NAMES<1> = 'OLD.INPUT'\n"
+            "      INPUT.FIELD.CNT = DCOUNT(INPUT.FIELD.NAMES, @AM)\n"
+            "      FILENAME = 'CUSTOMER'\n"
+            "      OPEN '', FILENAME TO TEMPFILE ELSE NOT.OPENED<-1> = FILENAME\n"
+            "      OPEN 'DICT', FILENAME TO DICT.FILE ELSE NOT.OPENED<-1> = 'DICT ':FILENAME\n"
+        )
+        request = Mvis001SourceGenerationRequest(
+            universe_file="ORDERS",
+            input_parameters=["ORDER_ID"],
+            required_output_fields=["PHONE"],
+        )
+        with self.assertRaises(ValidationError):
+            Mvis001SourceGenerationRequest.model_validate({
+                **request.model_dump(),
+                "selected_program": "MVIS.POC",
+            })
+
+        with (
+            patch.object(
+                service_programs,
+                "_read_embedded_mvis001_source",
+                return_value=(template, "template-hash"),
+            ),
+            patch.object(
+                service_programs,
+                "persist_preview_artifact",
+                return_value={"artifact_id": "preview-1", "filename": "MVIS.POC.preview"},
+            ),
+            patch.object(
+                service_programs,
+                "_read_mvis_poc_source",
+                side_effect=AssertionError("Button 1 must not load MVIS.POC"),
+            ),
+        ):
+            result = service_programs.generate_from_mvis001(request)
+
+        self.assertEqual(result["generation_provider"], "mvis001-local")
+        self.assertIn("INPUT.FIELD.NAMES<1> = 'ORDER_ID'", result["source"])
+        self.assertNotIn("SAMPLE-VALUE", result["source"])
+        self.assertIn("OUTPUT.FIELD.NAMES<1> = 'PHONE'", result["source"])
+        self.assertIn("FILENAME = 'ORDERS'", result["source"])
 
     # Block writes and report missing input checks in generated source.
     def test_read_only_validator_blocks_mutation_and_checks_standard_patterns(self):
@@ -126,55 +191,6 @@ ESCAPE.FIELD:*
         self.assertTrue(any(
             check["check"] == "selection_input_safety" and check["severity"] == "error"
             for check in report["checks"]
-        ))
-
-    # Include contract mappings, performance cases, and release guidance in artifacts.
-    def test_generated_package_contains_contract_mappings_and_release_guidance(self):
-        request = main.ServiceProgramGenerationRequest(
-            universe_file="CUSTOMER",
-            http_method="GET",
-            input_parameters=[main.InputParameter(name="CUST.ID", required=True)],
-            selection_logic="SELECT CUSTOMER WITH @ID = CUST.ID",
-            required_output_fields=["NAME"],
-            response_format="Single JSON object",
-            expected_record_volume="Small",
-            data_access_intent="Read-only",
-        )
-        report = {"performance_engine": {"stages": {"benchmarking": {"available": False}}}}
-        artifacts = main._generated_service_artifacts(
-            request,
-            "MVIS.GEN.CUSTOMER.GET",
-            "source",
-            {
-                "cust.id": {
-                    "name": "CUST.ID",
-                    "type": "D",
-                    "attribute": 0,
-                    "conversion_code": "",
-                },
-                "name": {
-                    "name": "NAME",
-                    "type": "D",
-                    "attribute": 1,
-                    "conversion_code": "",
-                },
-            },
-            report,
-        )
-
-        self.assertIsNone(artifacts["template"])
-        self.assertEqual(artifacts["base_template"], "MVIS.POC")
-        self.assertEqual(artifacts["service_contract"]["input_mappings"][0]["dictionary_field"], "CUST.ID")
-        self.assertEqual(artifacts["service_contract"]["output_mappings"][0]["json_property"], "name")
-        self.assertNotIn("resource", artifacts["service_contract"])
-        self.assertNotIn("resource", artifacts["example_request"])
-        self.assertEqual(artifacts["performance_report"], report)
-        self.assertTrue(artifacts["deployment_instructions"])
-        self.assertTrue(artifacts["rollback_steps"])
-        self.assertIn("compiler_validation", artifacts["static_validation"])
-        self.assertTrue(any(
-            case["category"] == "performance"
-            for case in artifacts["test_cases"]
         ))
 
     # Check deterministic source passes hard safety checks without being compiled.
