@@ -4,6 +4,19 @@ import api from '../api';
 import ChatPanel from './ChatPanel';
 import BuilderIntelligence from './BuilderIntelligence';
 
+function saveTextFile(content, filename) {
+  const downloadUrl = URL.createObjectURL(
+    new Blob([content], { type: 'text/plain;charset=utf-8' }),
+  );
+  const downloadLink = document.createElement('a');
+  downloadLink.href = downloadUrl;
+  downloadLink.download = filename;
+  document.body.appendChild(downloadLink);
+  downloadLink.click();
+  downloadLink.remove();
+  window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+}
+
 function ServiceBuilder({ builder }) {
   const {
     draftGenerated, draftValidation, programResolution, setProgramResolution,
@@ -12,11 +25,30 @@ function ServiceBuilder({ builder }) {
     generateAfterCandidateReview, generateMvis001Source,
     clarificationAnswers, questions, repositorySearchState,
   } = builder;
-  const [lastDownloadedProgramIdentifier, setLastDownloadedProgramIdentifier] = useState('');
+  const [lastDownloadedBundle, setLastDownloadedBundle] = useState(null);
   const [isDownloading, setIsDownloading] = useState(false);
   const [downloadError, setDownloadError] = useState('');
 
   const downloadSource = async () => {
+    const isMvis001Download = programResolution?.generation_provider === 'mvis001-local';
+    const isSearchedProgram = !programResolution?.generation_provider
+      && Boolean(programResolution?.source_file);
+    if (isSearchedProgram && typeof programResolution?.source === 'string') {
+      setIsDownloading(true);
+      setDownloadError('');
+      try {
+        const programFilename = (
+          programResolution.program_name || programResolution.source_file
+        ).replace(/[<>:"/\\|?*\x00-\x1F]/g, '_');
+        saveTextFile(programResolution.source, programFilename);
+      } catch (error) {
+        setDownloadError(error.message || 'The searched program could not be downloaded.');
+      } finally {
+        setIsDownloading(false);
+      }
+      return;
+    }
+
     const artifactId = programResolution?.preview_artifact?.artifact_id;
     if (!programResolution?.source || !artifactId) {
       setDownloadError('This source preview is not available for download.');
@@ -34,7 +66,6 @@ function ServiceBuilder({ builder }) {
         throw new Error('The server returned an invalid source download.');
       }
 
-      const isMvis001Download = programResolution.generation_provider === 'mvis001-local';
       let downloadFilename;
       if (isMvis001Download) {
         const programIdentifier = headers['x-program-identifier'];
@@ -47,7 +78,7 @@ function ServiceBuilder({ builder }) {
               ? { ...current, source, program_name: programIdentifier }
               : current
           ));
-          setLastDownloadedProgramIdentifier(programIdentifier);
+          setLastDownloadedBundle({ artifactId, identifier: programIdentifier });
         });
         downloadFilename = programIdentifier;
       } else {
@@ -56,15 +87,7 @@ function ServiceBuilder({ builder }) {
         downloadFilename = filename?.[1] || programResolution.preview_filename || 'unibasic-source.preview';
       }
 
-      const blob = new Blob([source], { type: 'text/plain;charset=utf-8' });
-      const downloadUrl = URL.createObjectURL(blob);
-      const downloadLink = document.createElement('a');
-      downloadLink.href = downloadUrl;
-      downloadLink.download = downloadFilename;
-      document.body.appendChild(downloadLink);
-      downloadLink.click();
-      downloadLink.remove();
-      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
+      saveTextFile(source, downloadFilename);
     } catch (error) {
       const detail = error.response?.data?.detail;
       setDownloadError(
@@ -74,6 +97,52 @@ function ServiceBuilder({ builder }) {
       );
     } finally {
       setIsDownloading(false);
+    }
+  };
+
+  const activeArtifactId = programResolution?.preview_artifact?.artifact_id;
+  const activeDownloadedIdentifier = lastDownloadedBundle
+    && lastDownloadedBundle.artifactId === activeArtifactId
+    ? lastDownloadedBundle.identifier
+    : '';
+  const canDownloadMvisBundle = (
+    programResolution?.generation_provider === 'mvis001-local'
+    && Boolean(activeArtifactId && activeDownloadedIdentifier)
+  );
+  const canRequestMvisBundle = (
+    programResolution?.generation_provider === 'mvis001-local'
+    && Boolean(activeArtifactId)
+  );
+
+  const downloadMvisCompanion = async (companion) => {
+    if (!canRequestMvisBundle) return;
+    if (!canDownloadMvisBundle) {
+      setDownloadError('Download UniBasic source first to allocate the shared program identifier.');
+      return;
+    }
+
+    setDownloadError('');
+    try {
+      const { data: content } = await api.get(
+        `/services/previews/${encodeURIComponent(activeArtifactId)}/bundles/` +
+          `${encodeURIComponent(activeDownloadedIdentifier)}/${companion}`,
+        { responseType: 'text' },
+      );
+      if (typeof content !== 'string') {
+        throw new Error('The server returned an invalid companion download.');
+      }
+
+      const filename = companion === 'details-json'
+        ? `${activeDownloadedIdentifier}DetailsJSON.ext`
+        : `RESPONSE.${activeDownloadedIdentifier}`;
+      saveTextFile(content, filename);
+    } catch (error) {
+      const detail = error.response?.data?.detail;
+      setDownloadError(
+        typeof detail === 'string'
+          ? detail
+          : error.message || 'The companion download could not be prepared.',
+      );
     }
   };
 
@@ -232,7 +301,14 @@ function ServiceBuilder({ builder }) {
                   )}
                   <div className={`program-resolution-note program-resolution-${programResolution.status}`} role="status">
                     <strong>{programResolution.program_name || 'Existing service search'}</strong>
-                    <p>{programResolution.message}</p>
+                    <p>
+                      {programResolution.status === 'no_match'
+                        ? 'No matching program was found based on the user inputs.'
+                        : programResolution.message}
+                    </p>
+                    {programResolution.status === 'no_match' && (
+                      <p>Click the button below to generate a template subroutine program.</p>
+                    )}
                     {programResolution.candidate_status && (
                       <p>
                         {programResolution.candidate_status === 'error'
@@ -304,6 +380,17 @@ function ServiceBuilder({ builder }) {
                       <p>Source preview is truncated. Inspect the complete source before reuse or extension.</p>
                     )}
                   </div>
+                  {programResolution.status === 'no_match' && draftValidation?.status === 'valid' && (
+                    <div className="candidate-generation-actions">
+                      <button
+                        className="generate-button"
+                        type="button"
+                        onClick={generateMvis001Source}
+                      >
+                        Generate new source based on Input Parameters
+                      </button>
+                    </div>
+                  )}
                   {['review_required', 'reuse'].includes(programResolution.status) && draftValidation?.status === 'valid' && (
                     <div className="candidate-generation-actions">
                       <button
@@ -311,7 +398,7 @@ function ServiceBuilder({ builder }) {
                         type="button"
                         onClick={generateMvis001Source}
                       >
-                        Generate new source based on Input/Output fields
+                        Generate new source based on Input Parameters
                       </button>
                       <button
                         className="generate-button"
@@ -340,17 +427,28 @@ function ServiceBuilder({ builder }) {
                         >
                           {isDownloading
                             ? 'Preparing UniBasic download...'
-                            : `Download UniBasic source${programResolution.generation_provider === 'mvis001-local'
-                              && lastDownloadedProgramIdentifier
-                              ? `: ${lastDownloadedProgramIdentifier}`
-                              : ''}`}
+                            : 'Download UniBasic source'}
                         </button>
-                        <button className="download-source-button" type="button">
-                          MVISDetailsJSON.ext
-                        </button>
-                        <button className="download-source-button" type="button">
-                          RESPONSE.MVIS
-                        </button>
+                        {programResolution.generation_provider === 'mvis001-local' && (
+                          <>
+                            <button
+                              className="download-source-button"
+                              type="button"
+                              disabled={!canRequestMvisBundle || isDownloading}
+                              onClick={() => downloadMvisCompanion('details-json')}
+                            >
+                              MVISDetailsJSON.ext
+                            </button>
+                            <button
+                              className="download-source-button"
+                              type="button"
+                              disabled={!canRequestMvisBundle || isDownloading}
+                              onClick={() => downloadMvisCompanion('response-mvis')}
+                            >
+                              RESPONSE.MVIS
+                            </button>
+                          </>
+                        )}
                       </div>
                       {downloadError && <p role="alert">{downloadError}</p>}
                       <pre className="code-preview response-preview">{programResolution.source}</pre>

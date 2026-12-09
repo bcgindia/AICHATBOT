@@ -45,6 +45,16 @@ def download_generated_preview(artifact_id: str):
     return service_program_service.prepare_preview_download(artifact_id)
 
 
+@router.get("/services/previews/{artifact_id}/bundles/{identifier}/details-json")
+def download_mvis_details(artifact_id: str, identifier: str):
+    return service_program_service.prepare_mvis_details_download(artifact_id, identifier)
+
+
+@router.get("/services/previews/{artifact_id}/bundles/{identifier}/response-mvis")
+def download_response_mvis(artifact_id: str, identifier: str):
+    return service_program_service.prepare_response_mvis_download(artifact_id, identifier)
+
+
 @router.get("/services/generation-audit/{request_id}")
 def get_generation_audit(request_id: str):
     return service_program_service.get_generation_audit(request_id)

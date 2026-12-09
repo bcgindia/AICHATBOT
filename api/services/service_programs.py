@@ -120,12 +120,14 @@ def _adapt_mvis001_source(
 
 def generate_from_mvis001(request: Mvis001SourceGenerationRequest) -> dict[str, object]:
     template_source, template_hash = _read_embedded_mvis001_source()
+    input_parameters = [field.strip() for field in request.input_parameters]
     source = _adapt_mvis001_source(
         template_source,
         request.universe_file,
-        request.input_parameters,
+        input_parameters,
         request.required_output_fields,
     )
+    source = _replace_mvis001_program_identifier(source, "MVIS001")
     preview_artifact = persist_preview_artifact(
         source,
         "MVIS001",
@@ -134,6 +136,7 @@ def generate_from_mvis001(request: Mvis001SourceGenerationRequest) -> dict[str, 
             "base_template": "MVIS001",
             "template_source": "api/templates/MVIS001.bas",
             "template_sha256": template_hash,
+            "input_parameters": input_parameters,
         },
     )
     return {
@@ -151,20 +154,25 @@ def _replace_mvis001_program_identifier(source: str, identifier: str) -> str:
     replacements = (
         (
             re.compile(
-                r"(?m)^([ \t]*\*[ \t]*Program[ \t]*:[ \t]*)MVIS\.POC([ \t]*\*)(?=\r?$)"
+                r"(?m)^([ \t]*\*[ \t]*Program[ \t]*:[ \t]*)(?:MVIS\.POC|MVIS\d{3,})([ \t]*\*)(?=\r?$)"
             ),
             lambda match: f"{match.group(1)}{identifier}{match.group(2)}",
             "program comment",
         ),
         (
-            re.compile(r"(?m)^([ \t]*SUBROUTINE[ \t]+)MVIS\.POC(?=[ \t]*\()"),
+            re.compile(r"(?m)^([ \t]*SUBROUTINE[ \t]+)(?:MVIS\.POC|MVIS\d{3,})(?=[ \t]*\()"),
             lambda match: f"{match.group(1)}{identifier}",
             "subroutine declaration",
         ),
         (
-            re.compile(r"(?m)^([ \t]*PGM\.NAME[ \t]*=[ \t]*)'MVIS\.POC'([ \t]*)(?=\r?$)"),
+            re.compile(r"(?m)^([ \t]*PGM\.NAME[ \t]*=[ \t]*)'(?:MVIS\.POC|MVIS\d{3,})'([ \t]*)(?=\r?$)"),
             lambda match: f"{match.group(1)}'{identifier}'{match.group(2)}",
             "PGM.NAME assignment",
+        ),
+        (
+            re.compile(r"(?m)^([ \t]*EXTRACT\.RULES[ \t]*=[ \t]*)'[^'\r\n]*DetailsJSON\.ext'([ \t]*)(?=\r?$)"),
+            lambda match: f"{match.group(1)}'{identifier}DetailsJSON.ext'{match.group(2)}",
+            "EXTRACT.RULES assignment",
         ),
     )
     updated = source
@@ -205,6 +213,15 @@ def prepare_preview_download(artifact_id: str) -> PlainTextResponse:
         )
         connection.execute(
             """
+            CREATE TABLE IF NOT EXISTS program_download_bundles (
+                artifact_id TEXT NOT NULL,
+                identifier TEXT NOT NULL UNIQUE,
+                PRIMARY KEY (artifact_id, identifier)
+            )
+            """
+        )
+        connection.execute(
+            """
             INSERT OR IGNORE INTO program_download_sequences(sequence_name, next_value)
             VALUES ('mvis', 1)
             """
@@ -236,8 +253,95 @@ def prepare_preview_download(artifact_id: str) -> PlainTextResponse:
         )
         if cursor.rowcount != 1:
             raise HTTPException(status_code=503, detail="Unable to persist the program identifier.")
+        connection.execute(
+            """
+            INSERT INTO program_download_bundles(artifact_id, identifier)
+            VALUES (?, ?)
+            """,
+            (artifact_id, identifier),
+        )
 
     return response
+
+
+def _prepare_mvis_companion_download(
+    artifact_id: str,
+    identifier: str,
+    companion: str,
+) -> PlainTextResponse:
+    if not re.fullmatch(r"MVIS\d{3,}", identifier):
+        raise HTTPException(status_code=422, detail="Invalid generated program identifier.")
+
+    artifact = get_preview_artifact(artifact_id)
+    provenance = artifact.get("provenance")
+    if not (
+        isinstance(provenance, dict)
+        and provenance.get("workflow") == "button_1_mvis001"
+    ):
+        raise HTTPException(status_code=422, detail="Companion downloads require an MVIS001 source preview.")
+
+    input_parameters = provenance.get("input_parameters")
+    if not isinstance(input_parameters, list) or any(
+        not isinstance(name, str)
+        or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", name)
+        for name in input_parameters
+    ):
+        raise HTTPException(status_code=503, detail="The preview's input field names are unavailable or invalid.")
+
+    with search_index._database() as connection:
+        bundle = connection.execute(
+            """
+            SELECT 1 FROM program_download_bundles
+            WHERE artifact_id = ? AND identifier = ?
+            """,
+            (artifact_id, identifier),
+        ).fetchone()
+    if bundle is None:
+        raise HTTPException(status_code=404, detail="The requested download bundle was not found.")
+
+    if companion == "details-json":
+        extraction_fields = "\n".join(
+            f'    <field_extraction field="{index}" path="{name}/text()"/>'
+            for index, name in enumerate(input_parameters, start=1)
+        )
+        content = (
+            "<U2XML_extraction>\n"
+            '  <file_extraction start="/MVISDetails">\n'
+            f"{extraction_fields}\n"
+            "  </file_extraction>\n"
+            "</U2XML_extraction>\n"
+        )
+        filename = f"{identifier}DetailsJSON.ext"
+    elif companion == "response-mvis":
+        request_fields = ", ".join(
+            f'{json.dumps(name, ensure_ascii=False)}:""'
+            for name in input_parameters
+        )
+        request_json = f'{{"MVISDetails":{{{request_fields}}}}}'
+        content = (
+            "*TEST CASE\n"
+            f"REQUEST = '{request_json}'\n"
+            f"CALL {identifier}(REQUEST,RESPONSE)\n"
+            "CRT RESPONSE\n"
+            "END\n"
+        )
+        filename = f"RESPONSE.{identifier}"
+    else:
+        raise HTTPException(status_code=404, detail="Unknown companion download.")
+
+    return PlainTextResponse(
+        content,
+        media_type="text/plain",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def prepare_mvis_details_download(artifact_id: str, identifier: str) -> PlainTextResponse:
+    return _prepare_mvis_companion_download(artifact_id, identifier, "details-json")
+
+
+def prepare_response_mvis_download(artifact_id: str, identifier: str) -> PlainTextResponse:
+    return _prepare_mvis_companion_download(artifact_id, identifier, "response-mvis")
 
 
 def _read_mvis_poc_source() -> tuple[Path, str, str]:

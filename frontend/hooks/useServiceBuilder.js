@@ -379,37 +379,6 @@ export function useServiceBuilder() {
       });
       return;
     }
-    if (resolution?.status !== 'no_match') return;
-
-    setProgramResolution({ status: 'generating', generation_provider: 'mvis001-local' });
-    try {
-      // Generate the no-match preview from the embedded MVIS001 template.
-      const { data } = await api.post('/services/generate-from-mvis001', {
-        universe_file: requirements.file.trim(),
-        input_parameters: parseInputParameters(requirements.inputParameters)
-          .map(({ name }) => name),
-        required_output_fields: outputFields,
-      });
-      setProgramResolution({
-        ...data,
-        candidate_status: resolution.status,
-        candidate_message: resolution.message,
-      });
-    } catch (error) {
-      // Extract generation failure details for the MVIS001 preview.
-      const detail = error.response?.data?.detail;
-      setProgramResolution({
-        status: 'error',
-        program_name: 'MVIS001 generation failed',
-        candidate_status: resolution.status,
-        candidate_message: resolution.message,
-        message: Array.isArray(detail)
-          ? detail.join(' ')
-          : typeof detail === 'string'
-            ? detail
-            : 'The specification was validated, but an MVIS001 preview could not be generated.',
-      });
-    }
   };
 
   // Generate new code only after the user reviews and rejects partial candidates.
@@ -482,7 +451,7 @@ export function useServiceBuilder() {
 
   // Generate a preview from the fixed MVIS001 template and current questionnaire values.
   const generateMvis001Source = async () => {
-    if (!['review_required', 'reuse'].includes(programResolution?.status)) return;
+    if (!['no_match', 'review_required', 'reuse'].includes(programResolution?.status)) return;
 
     const universeFile = requirements.file.trim();
     if (!universeFile) {
@@ -511,7 +480,15 @@ export function useServiceBuilder() {
           .map(({ name }) => name),
         required_output_fields: outputFields,
       });
-      setProgramResolution(data);
+      setProgramResolution({
+        ...data,
+        ...(reviewedResolution.status === 'no_match'
+          ? {
+            candidate_status: reviewedResolution.status,
+            candidate_message: reviewedResolution.message,
+          }
+          : {}),
+      });
     } catch (error) {
       // Extract the adaptation error without discarding the original candidate.
       const detail = error.response?.data?.detail;
