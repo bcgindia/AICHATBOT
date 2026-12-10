@@ -916,11 +916,11 @@
   line-height: 1.5;
 }
 
-.mvis-api-test summary {
+.mvis-api-test h4 {
+  margin: 0;
   color: #354055;
   font-size: 11px;
   font-weight: 700;
-  cursor: pointer;
 }
 
 .mvis-api-test p {
@@ -1160,6 +1160,35 @@
   min-height: 180px;
   padding: 9px 10px;
   font-family: SFMono-Regular, Consolas, Liberation Mono, monospace;
+  line-height: 1.5;
+}
+
+.postman-test-suites {
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px solid #eceef2;
+}
+
+.postman-test-suites h4 {
+  margin: 0;
+  color: #354055;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.postman-test-suite-list {
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.postman-test-suite-card {
+  padding: 8px 10px;
+  border: 1px solid #e3e7ef;
+  border-radius: 7px;
+  color: #596579;
+  background: #fff;
+  font-size: 10px;
   line-height: 1.5;
 }
 

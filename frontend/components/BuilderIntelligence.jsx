@@ -1,5 +1,13 @@
 import { useEffect, useState } from 'react';
 
+const postmanTestSuiteCategories = [
+  'Positive Test Cases',
+  'Input Validation',
+  'Business Logic Validation',
+  'Response Validation',
+  'Error Handling',
+];
+
 function BuilderIntelligence({
   intelligenceReport,
   programResolution,
@@ -356,8 +364,8 @@ function BuilderIntelligence({
           Run validation to review repository matches, dictionary metadata, and static performance checks.
         </p>
       )}
-      <details className="mvis-api-test">
-        <summary>MVIS API Test</summary>
+      <div className="mvis-api-test">
+        <h4>MVIS API Test</h4>
         <p>
           Test the validated {method || 'GET/POST'} contract at a deployed MVIS URL.
           GET inputs are sent as query parameters; POST inputs are sent as a JSON body.
@@ -515,7 +523,19 @@ function BuilderIntelligence({
             Validated expected outputs: {outputMappings.map(({ name }) => name).join(', ')}
           </p>
         )}
-      </details>
+      </div>
+      {['GET', 'POST'].includes(method) && (
+        <section className="postman-test-suites" aria-labelledby="postman-test-suites-title">
+          <h4 id="postman-test-suites-title">{method} Method – Test Suites</h4>
+          <div className="postman-test-suite-list">
+            {postmanTestSuiteCategories.map((category) => (
+              <div className="postman-test-suite-card" key={category}>
+                {category}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </section>
   );
 }
