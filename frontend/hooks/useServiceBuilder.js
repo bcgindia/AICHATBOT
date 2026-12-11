@@ -160,7 +160,7 @@ export function useServiceBuilder() {
     try {
       return { value: JSON.parse(effectiveDraftSpecification), error: '' };
     } catch {
-      return { value: null, error: 'Draft specification is not valid JSON.' };
+      return { value: null, error: 'Requirements Summary is not valid JSON.' };
     }
   }, [draftGenerated, effectiveDraftSpecification]);
   // Record the user's answer, validate file selections, and advance the chat.
@@ -179,10 +179,10 @@ export function useServiceBuilder() {
         const detail = error.response?.data?.detail;
         // Convert catalog lookup failures into a user-facing chat message.
         const errorMessage = error.response?.status === 404
-          ? `UniVerse file "${message}" was not found.`
+          ? `Data file "${message}" was not found.`
           : typeof detail === 'string'
-            ? `The UniVerse file could not be verified: ${detail}`
-            : 'The UniVerse file could not be verified. Please try again.';
+            ? `The data file could not be verified: ${detail}`
+            : 'The data file could not be verified. Please try again.';
         setMessages((current) => [
           ...current,
           { role: 'user', text: message },
@@ -213,7 +213,7 @@ export function useServiceBuilder() {
       { role: 'user', text: message },
       nextQuestion
         ? { role: 'assistant', ...nextQuestion }
-        : { role: 'assistant', text: 'All required details are captured. Review your answers to find or generate a UniBasic service.' },
+        : { role: 'assistant', text: 'All required details are captured. Review your answers, then find or create a program.' },
     ]);
     setDraftGenerated(false);
     setDraftValidation(null);
@@ -249,7 +249,7 @@ export function useServiceBuilder() {
       setDraftGenerated(true);
       setDraftValidation({
         status: 'invalid',
-        errors: ['Draft specification is not valid JSON. Fix the JSON before validating it.'],
+        errors: ['Requirements Summary is not valid JSON. Fix the JSON before validating it.'],
         input_mappings: [],
         output_mappings: [],
       });
@@ -457,7 +457,7 @@ export function useServiceBuilder() {
     if (!universeFile) {
       setProgramResolution({
         status: 'error',
-        message: 'Cannot generate from MVIS001 without the current UniVerse filename.',
+        message: 'Cannot create a program without the current data file name.',
         source: '',
         preview_artifact: null,
       });

@@ -201,7 +201,7 @@ function BuilderIntelligence({
   return (
     <section className="detail-section intelligence-section" aria-labelledby="intelligence-title">
       <div className="section-title-row">
-        <h3 id="intelligence-title">Builder intelligence</h3>
+        <h3 id="intelligence-title">Service Readiness Check</h3>
         <span className="format-label">A–D</span>
       </div>
       {intelligenceReport?.error ? (
@@ -361,18 +361,24 @@ function BuilderIntelligence({
         </div>
       ) : (
         <p className="program-resolution-note">
-          Run validation to review repository matches, dictionary metadata, and static performance checks.
+          Review whether your requirements can be supported by the existing programs and data files.
+          Identify any issues that may need your attention.
         </p>
       )}
       <div className="mvis-api-test">
         <h4>MVIS API Test</h4>
         <p>
-          Test the validated {method || 'GET/POST'} contract at a deployed MVIS URL.
-          GET inputs are sent as query parameters; POST inputs are sent as a JSON body.
+          Test your deployed service
         </p>
         <p>
-          Values come from each input’s <code>sample_value</code> in Draft specification.
-          Expected output fields are not sent in the request. Browser CORS rules apply.
+          Enter your service URL and provide the information you want to test.
+        </p>
+        <p>
+          GET requests send information through the URL. POST requests send information in the request body.
+        </p>
+        <p>
+          AIAGENT uses your expected response fields to help verify the returned information.
+          These fields are not included in the request.
         </p>
         <form className="mvis-api-request-form" onSubmit={testMvisApi}>
           <div className="mvis-api-url-row">

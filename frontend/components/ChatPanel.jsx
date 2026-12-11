@@ -3,7 +3,7 @@ import CatalogFields from './CatalogFields';
 
 function ChatPanel({ builder }) {
   const {
-    requirements, messages, composerText, setComposerText, draftGenerated, draftValidation,
+    requirements, messages, composerText, setComposerText, draftValidation,
     validatingFile, conversationScrollRef,
     questions, clarificationAnswers, currentQuestion, allAnswersCaptured,
     currentCatalogFields, catalogFieldsLoading, inputParameters, sendMessage,
@@ -20,7 +20,7 @@ function ChatPanel({ builder }) {
                 {message.role === 'user' ? 'Y' : 'S'}
               </span>
               <div className="message-content">
-                <div className="message-author">{message.role === 'user' ? 'You' : 'Service Studio'}</div>
+                <div className="message-author">{message.role === 'user' ? 'You' : 'Service Assistant'}</div>
                 <p>{message.question || message.text}</p>
                 {message.help && <p className="message-help">{message.help}</p>}
               </div>
@@ -32,7 +32,7 @@ function ChatPanel({ builder }) {
       <div className="workspace-details">
         <section className="detail-section" aria-labelledby="clarification-title">
           <div className="section-title-row">
-            <h3 id="clarification-title">Clarification questions</h3>
+            <h3 id="clarification-title">Let's define your service</h3>
             <div className="clarification-actions">
               <span className="question-count">{clarificationAnswers.length}/{questions.length}</span>
               <button
@@ -41,7 +41,7 @@ function ChatPanel({ builder }) {
                 disabled={!allAnswersCaptured}
                 onClick={generateDraft}
               >
-                {draftGenerated ? 'Find or generate again' : 'Find or generate UniBasic program'}
+                Find or Create UniBasic Program
               </button>
             </div>
           </div>
@@ -63,20 +63,20 @@ function ChatPanel({ builder }) {
               ))}
             </ul>
           ) : (
-            <p className="complete-message">Your answers will appear here as you work through the questions.</p>
+            <p className="complete-message">Your selections and answers will appear here.</p>
           )}
           {draftValidation && (
             <div className={`validation-summary validation-${draftValidation.status}`} role="status">
               <strong>
                 {draftValidation.status === 'checking'
-                  ? 'Checking catalog metadata...'
+                  ? 'Checking available data fields...'
                   : draftValidation.status === 'valid'
-                    ? 'Draft fields verified against the live dictionary.'
+                    ? 'Requirements verified against available data fields.'
                     : draftValidation.status === 'invalid'
-                      ? 'Draft generated with validation errors.'
+                      ? 'Requirements need attention.'
                       : draftValidation.status === 'not_checked'
-                        ? 'Draft edited; validation must be rerun.'
-                        : 'Catalog validation unavailable; metadata is unverified.'}
+                        ? 'Requirements edited; review them again.'
+                        : 'Data field check unavailable. Review these fields before continuing.'}
               </strong>
               {draftValidation.errors.length > 0 && (
                 <ul>

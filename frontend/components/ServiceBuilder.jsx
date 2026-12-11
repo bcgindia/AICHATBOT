@@ -17,6 +17,78 @@ function saveTextFile(content, filename) {
   window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
 }
 
+function friendlyProgramMessage(resolution) {
+  if (resolution.status === 'reuse') {
+    return 'An existing program matches your requirements. Review it before using it.';
+  }
+  if (resolution.status === 'review_required') {
+    return 'An existing program may be close to your requirements. Review it before deciding.';
+  }
+  if (resolution.status === 'generated') {
+    return 'A new program preview was created from your requirements.';
+  }
+  if (resolution.status === 'blocked') {
+    return 'Your requirements need to be reviewed before a program can be created.';
+  }
+  return resolution.message;
+}
+
+function friendlyCandidateStatus(status) {
+  if (status === 'reuse' || status === 'matched') return 'Matches';
+  if (status === 'partial_reuse') return 'Close match';
+  if (status === 'no_match') return 'No match';
+  return status;
+}
+
+function friendlyCandidateType(type) {
+  if (type === 'exact_business_logic') return 'Exact match';
+  if (type === 'partial_reuse') return 'Close match';
+  if (type === 'source_inspection') return 'Existing program';
+  if (type === 'generated') return 'New program';
+  return type;
+}
+
+function friendlyMatch(text) {
+  const normalized = String(text || '').toLowerCase();
+  if (normalized.includes('partial')) return 'Partially matches — review the details.';
+  if (normalized.includes('no match') || normalized.includes('not matched')) {
+    return 'Does not match.';
+  }
+  if (normalized.includes('match')) return 'Matches the requirements.';
+  return text;
+}
+
+function friendlyRecommendation(text) {
+  const normalized = String(text || '').toLowerCase();
+  if (normalized.includes('correct the requirement')) {
+    return 'Update the requirements before continuing.';
+  }
+  if (normalized.includes('reuse selected logic')) {
+    return 'Review this program and any related programs before using it.';
+  }
+  if (normalized.includes('generate')) return 'Create a new program.';
+  if (normalized.includes('reuse')) return 'Review this program before using it.';
+  return text;
+}
+
+function friendlyAnalysisNote() {
+  return (
+    'This is a review of the saved program code, not a live test. Access rights, runtime behavior, ' +
+    'and speed have not been verified. Related programs may also need review.'
+  );
+}
+
+function friendlySideEffects(sideEffects) {
+  const evidence = sideEffects.join(' ').toUpperCase();
+  const changes = [];
+  if (/\bDELETE\b/.test(evidence)) changes.push('delete records');
+  if (/\b(?:WRITEU?|MATWRITE)\b/.test(evidence)) changes.push('add or update records');
+  if (/\b(?:EXECUTE|PERFORM)\b/.test(evidence)) changes.push('run another action');
+  return changes.length
+    ? `This program may ${changes.join(', ')}. Review it before using it.`
+    : 'This program may change data. Review it before using it.';
+}
+
 function ServiceBuilder({ builder }) {
   const {
     draftGenerated, draftValidation, programResolution, setProgramResolution,
@@ -117,7 +189,7 @@ function ServiceBuilder({ builder }) {
   const downloadMvisCompanion = async (companion) => {
     if (!canRequestMvisBundle) return;
     if (!canDownloadMvisBundle) {
-      setDownloadError('Download UniBasic source first to allocate the shared program identifier.');
+      setDownloadError('Download the program source first to allocate the shared program identifier.');
       return;
     }
 
@@ -150,13 +222,13 @@ function ServiceBuilder({ builder }) {
     <main className="main-area" id="service-builder">
       <header className="topbar">
         <div className="topbar-section">
-          <div className="eyebrow">SERVICE WORKSPACE</div>
+          <div className="eyebrow">SERVICE BUILDER</div>
           <h1>Service Builder</h1>
         </div>
         <div className="topbar-section topbar-contract">
           <div>
-            <div className="eyebrow">SERVICE CONTRACT</div>
-            <h2>Requirements</h2>
+            <div className="eyebrow">SERVICE REQUIREMENTS</div>
+            <h2>Your Service Requirements</h2>
           </div>
           <span className="field-count">{clarificationAnswers.length}/{questions.length}</span>
         </div>
@@ -166,11 +238,11 @@ function ServiceBuilder({ builder }) {
       <div className="workspace">
         <ChatPanel builder={builder} />
 
-        <aside className="requirements-panel" aria-label="Response preview">
+        <aside className="requirements-panel" aria-label="Generated Program Preview">
           <div className="output-details">
             <section className="detail-section draft-section" aria-labelledby="draft-title">
               <div className="section-title-row">
-                <h3 id="draft-title">Draft specification</h3>
+                <h3 id="draft-title">Requirements Summary</h3>
                 <span className="format-label">JSON</span>
               </div>
               {draftGenerated ? (
@@ -178,7 +250,7 @@ function ServiceBuilder({ builder }) {
                   {parsedDraft?.error && <p className="draft-error" role="alert">{parsedDraft.error}</p>}
                   <textarea
                     className="code-preview draft-editor"
-                    aria-label="Editable draft specification JSON"
+                    aria-label="Editable requirements summary JSON"
                     value={effectiveDraftSpecification}
                     onChange={(event) => {
                       setDraftTextOverride(event.target.value);
@@ -187,7 +259,7 @@ function ServiceBuilder({ builder }) {
                       repositorySearchState.clearSearch();
                       setDraftValidation({
                         status: 'not_checked',
-                        errors: ['The draft was edited. Revalidate it against the live catalog.'],
+                        errors: ['The requirements summary was edited. Review it again.'],
                         input_mappings: [],
                         output_mappings: [],
                       });
@@ -196,17 +268,17 @@ function ServiceBuilder({ builder }) {
                   />
                   {draftValidation && (
                     <div className={`validation-summary validation-${draftValidation.status}`}>
-                      <strong>Dictionary review: {draftValidation.status}</strong>
+                      <strong>Requirements review: {draftValidation.status}</strong>
                       {draftValidation.status === 'valid' ? (
                         <>
                           <p>
-                            Valid inputs:{' '}
+                            Verified information needed:{' '}
                             {(draftValidation.input_mappings ?? [])
                               .map(({ name, universe_field }) => `${name} → ${universe_field}`)
                               .join(', ') || 'none'}
                           </p>
                           <p>
-                            Valid output fields:{' '}
+                            Verified information to return:{' '}
                             {(draftValidation.output_mappings ?? [])
                               .map(({ name, attribute }) => `${name} (attribute ${attribute})`)
                               .join(', ') || 'none'}
@@ -223,32 +295,34 @@ function ServiceBuilder({ builder }) {
                   )}
                 </>
               ) : (
-                <pre className="code-preview">Complete all questions and select “Find or generate UniBasic program”.</pre>
+                <pre className="code-preview">Complete all questions and select “Find or Create UniBasic Program”.</pre>
               )}
             </section>
 
             <section className="detail-section response-section" aria-labelledby="response-title">
               <div className="section-title-row">
-                <h3 id="response-title">Response preview</h3>
+                <h3 id="response-title">Program Preview</h3>
                 <span className="format-label">UNIBASIC</span>
               </div>
               {parsedDraft?.error ? (
                 <pre className="code-preview response-preview">{parsedDraft.error}</pre>
               ) : programResolution?.status === 'searching' ? (
-                <p className="program-resolution-note" role="status">Searching the account’s BP and .BP libraries for an existing compatible service...</p>
+                <p className="program-resolution-note" role="status">
+                  Looking for an existing program that matches your requirements...
+                </p>
               ) : programResolution?.status === 'generating' ? (
                 <p className="program-resolution-note" role="status">
                   {programResolution.generation_provider === 'service-builder'
-                    ? 'Generating an in-memory source copy with the requested outputs...'
+                    ? 'Creating a program preview from your requirements...'
                     : programResolution.generation_provider === 'mvis001-local'
-                      ? 'Generating a UniBasic preview from MVIS001...'
-                      : 'Generating a new read-only UniBasic preview locally from MVIS.POC...'}
+                      ? 'Creating a program preview from the MVIS001 template...'
+                      : 'Creating a new program preview...'}
                 </p>
               ) : programResolution ? (
                 <>
                   {programResolution.programs?.length > 0 && (
-                    <nav className="program-candidate-list" aria-label="Matching BP/.BP programs">
-                      <strong>Source-inspected candidates</strong>
+                    <nav className="program-candidate-list" aria-label="Programs that may match">
+                      <strong>Available programs</strong>
                       {programResolution.programs.map((program, index) => (
                         <button
                           className={`program-candidate${programResolution.selected_program_index === index ? ' program-candidate-selected' : ''}`}
@@ -278,21 +352,21 @@ function ServiceBuilder({ builder }) {
                   )}
                   {programResolution.comparison_report?.length > 0 && (
                     <div className="comparison-report">
-                      <strong>Discovery comparison</strong>
+                      <strong>How well each program matches</strong>
                       <table>
                         <thead>
                           <tr>
-                            <th>Candidate</th>
-                            <th>Match to requirement</th>
-                            <th>Recommendation</th>
+                            <th>Program</th>
+                            <th>How well it matches</th>
+                            <th>Suggested next step</th>
                           </tr>
                         </thead>
                         <tbody>
                           {programResolution.comparison_report.map((row) => (
                             <tr key={`${row.candidate_type}-${row.candidate}`}>
                               <td>{row.candidate}</td>
-                              <td>{row.match_to_requirement}</td>
-                              <td>{row.recommendation}</td>
+                              <td>{friendlyMatch(row.match_to_requirement)}</td>
+                              <td>{friendlyRecommendation(row.recommendation)}</td>
                             </tr>
                           ))}
                         </tbody>
@@ -300,84 +374,102 @@ function ServiceBuilder({ builder }) {
                     </div>
                   )}
                   <div className={`program-resolution-note program-resolution-${programResolution.status}`} role="status">
-                    <strong>{programResolution.program_name || 'Existing service search'}</strong>
+                    <strong>{programResolution.program_name || 'Program search'}</strong>
                     <p>
                       {programResolution.status === 'no_match'
-                        ? 'No matching program was found based on the user inputs.'
-                        : programResolution.message}
+                        ? 'No existing program matches these requirements.'
+                        : friendlyProgramMessage(programResolution)}
                     </p>
                     {programResolution.status === 'no_match' && (
-                      <p>Click the button below to generate a template subroutine program.</p>
+                      <p>Create a new program using your requirements.</p>
                     )}
                     {programResolution.candidate_status && (
                       <p>
                         {programResolution.candidate_status === 'error'
-                          ? `Existing service search could not complete: ${programResolution.candidate_message}`
+                          ? `The program search could not finish: ${programResolution.candidate_message}`
                           : programResolution.candidate_status === 'no_match'
-                            ? 'No existing program matched; this source is a generated preview.'
-                            : `Existing candidate: ${programResolution.candidate_program || 'not identified'} (${programResolution.candidate_status})`}
+                            ? 'No existing program matched. This is a new program preview.'
+                            : `Existing program found: ${programResolution.candidate_program || 'not identified'} — ${friendlyCandidateStatus(programResolution.candidate_status)}`}
                       </p>
                     )}
                     {programResolution.source_file && (
                       <span>
-                        {programResolution.library} / {programResolution.source_file}
+                        Program location: {programResolution.library} / {programResolution.source_file}
                       </span>
                     )}
                     {programResolution.candidate_type && (
                       <p>
-                        Candidate type: {programResolution.candidate_type}
-                        {typeof programResolution.score === 'number' ? ` · static relevance ${programResolution.score}` : ''}
+                        Review result: {friendlyCandidateType(programResolution.candidate_type)}
                       </p>
                     )}
                     {programResolution.matched_input_parameters?.length > 0 && (
-                      <p>Input overlap: {programResolution.matched_input_parameters.join(', ')}</p>
+                      <p>
+                        Information this program already handles:{' '}
+                        {programResolution.matched_input_parameters.join(', ')}
+                      </p>
                     )}
                     {programResolution.candidate_type && (
                       <p>
-                        Output overlap:{' '}
+                        Requested information already returned:{' '}
                         {programResolution.matched_output_fields?.length > 0
                           ? programResolution.matched_output_fields.join(', ')
-                          : 'None detected'}
+                          : 'No requested information was found.'}
                       </p>
                     )}
                     {Object.keys(programResolution.output_mappings ?? {}).length > 0 && (
                       <p>
-                        Source output mappings:{' '}
-                        {Object.entries(programResolution.output_mappings).map(([name, mapping]) => (
-                          `${name} <- ${mapping.record_variable}<${mapping.attribute}${mapping.value_position ? `,${mapping.value_position}` : ''}> (${mapping.files.join(', ')})`
-                        )).join(', ')}
+                        This program contains internal mappings for the requested return information.
+                        Review the program source before using it.
                       </p>
                     )}
                     {programResolution.missing_input_parameters?.length > 0 && (
-                      <p>Inputs not covered: {programResolution.missing_input_parameters.join(', ')}</p>
+                      <p>
+                        Information not handled by this program:{' '}
+                        {programResolution.missing_input_parameters.join(', ')}
+                      </p>
                     )}
                     {programResolution.missing_selection_inputs?.length > 0 && (
-                      <p>Selection inputs not covered: {programResolution.missing_selection_inputs.join(', ')}</p>
+                      <p>
+                        Record selection information not handled:{' '}
+                        {programResolution.missing_selection_inputs.join(', ')}
+                      </p>
                     )}
                     {programResolution.selection_file_matches === false && (
-                      <p>The SELECT file in the requirement does not match this program’s file.</p>
+                      <p>This program uses a different data file than the one requested.</p>
                     )}
                     {programResolution.selection_logic_review_required && (
-                      <p>Review the selection predicates before reusing or extending this program.</p>
+                      <p>Review how this program selects records before using it.</p>
                     )}
                     {programResolution.selection_statements?.length > 0 && (
-                      <p>Source SELECT statements: {programResolution.selection_statements.join(' · ')}</p>
+                      <p>
+                        This program has specific rules for finding records.
+                        Review the program source before using it.
+                      </p>
                     )}
                     {programResolution.missing_output_fields?.length > 0 && (
-                      <p>Outputs not covered: {programResolution.missing_output_fields.join(', ')}</p>
+                      <p>
+                        Information this program does not return:{' '}
+                        {programResolution.missing_output_fields.join(', ')}
+                      </p>
                     )}
-                    {programResolution.analysis_note && <p>{programResolution.analysis_note}</p>}
+                    {programResolution.analysis_note && <p>{friendlyAnalysisNote()}</p>}
                     {programResolution.side_effects?.length > 0 && (
-                      <p>Potential side effects found in source: {programResolution.side_effects.join(' · ')}</p>
+                      <p>{friendlySideEffects(programResolution.side_effects)}</p>
                     )}
                     {programResolution.dependencies?.programs?.length > 0 && (
-                      <p>Calls programs requiring separate source review: {programResolution.dependencies.programs.join(', ')}</p>
+                      <p>
+                        Other programs this program uses:{' '}
+                        {programResolution.dependencies.programs.join(', ')}
+                      </p>
                     )}
                     {programResolution.callers?.length > 0 && (
-                      <p>Programs that call this candidate and may be affected by changes: {programResolution.callers.join(', ')}</p>
+                      <p>
+                        Other programs that may be affected by changes:{' '}
+                        {programResolution.callers.join(', ')}
+                      </p>
                     )}
                     {programResolution.source_truncated && (
-                      <p>Source preview is truncated. Inspect the complete source before reuse or extension.</p>
+                      <p>This preview is shortened. Review the complete program before using it.</p>
                     )}
                   </div>
                   {programResolution.status === 'no_match' && draftValidation?.status === 'valid' && (
@@ -387,7 +479,7 @@ function ServiceBuilder({ builder }) {
                         type="button"
                         onClick={generateMvis001Source}
                       >
-                        Generate new source based on Input Parameters
+                        Create a new program from the information needed
                       </button>
                     </div>
                   )}
@@ -398,22 +490,22 @@ function ServiceBuilder({ builder }) {
                         type="button"
                         onClick={generateMvis001Source}
                       >
-                        Generate new source based on Input Parameters
+                        Create a new program from the information needed
                       </button>
                       <button
                         className="generate-button"
                         type="button"
                         onClick={generateAfterCandidateReview}
                       >
-                        Reject candidates and generate a new service
+                        Skip these programs and create a new one
                       </button>
                     </div>
                   )}
                   {programResolution.generation_provider && (
                     <p className="generator-attribution" role="status">
                       {programResolution.generation_provider === 'mvis001-local'
-                        ? 'Generated locally from MVIS001 (not OpenAI).'
-                        : 'Generated locally from MVIS.POC (not OpenAI).'}
+                        ? 'Created from the local MVIS001 template.'
+                        : 'Created from the local MVIS.POC template.'}
                     </p>
                   )}
                   {programResolution.source && (
@@ -427,7 +519,7 @@ function ServiceBuilder({ builder }) {
                         >
                           {isDownloading
                             ? 'Preparing UniBasic download...'
-                            : 'Download UniBasic source'}
+                            : 'Download program source'}
                         </button>
                         {programResolution.generation_provider === 'mvis001-local' && (
                           <>
@@ -454,10 +546,10 @@ function ServiceBuilder({ builder }) {
                       <pre className="code-preview response-preview">{programResolution.source}</pre>
                       {programResolution.generation_summary && (
                         <pre className="code-preview">
-                          {`Generation summary\nTarget U2 file: ${programResolution.generation_summary.target_u2_file}\n` +
-                            `Input parameters: ${programResolution.generation_summary.generated_input_parameters.join(', ') || 'None'}\n` +
-                            `Output parameters: ${programResolution.generation_summary.generated_output_parameters.join(', ') || 'None'}\n` +
-                            `Unresolved: ${programResolution.generation_summary.unresolved_requirements.join('; ') || 'None'}\n` +
+                          {                          `Generation summary\nData file: ${programResolution.generation_summary.target_u2_file}\n` +
+                          `Information needed: ${programResolution.generation_summary.generated_input_parameters.join(', ') || 'None'}\n` +
+                          `Information to return: ${programResolution.generation_summary.generated_output_parameters.join(', ') || 'None'}\n` +
+                          `Needs attention: ${programResolution.generation_summary.unresolved_requirements.join('; ') || 'None'}\n` +
                             `MVIS.POC SHA256: ${programResolution.generation_summary.mvis_poc_sha256}`}
                         </pre>
                       )}
@@ -466,18 +558,18 @@ function ServiceBuilder({ builder }) {
                 </>
               ) : (
                 <div className="program-resolution-note">
-                  <strong>How to try GET or POST</strong>
+                  <strong>How your service is created</strong>
                   <p>
-                    Choose a UniVerse file, an input field such as CUST.ID (required), and a matching selection
-                    such as SELECT CUSTOMER WITH CUST.ID = CUST.ID. Choose output fields that exist in that
-                    file’s dictionary, then select Find or generate.
+                    Tell us which data file your service should use, what information it needs, and what
+                    information you want it to return.
                   </p>
                   <p>
-                    GET inputs are intended for query parameters; POST inputs are intended for a JSON request
-                    body. This app generates a UniBasic subroutine preview only—it does not expose or run an
-                    HTTP endpoint. If no suitable source candidate exists, MVIS001 generates the preview
-                    locally from the embedded template. Reviewing and rejecting partial candidates remains a
-                    separate workflow.
+                    AIAGENT reviews your requirements against existing Rocket U2 programs to find a suitable
+                    program or generate a new UniBasic program.
+                  </p>
+                  <p>
+                    You can review the generated program before using it. Generating a program preview does
+                    not automatically deploy or run an API service.
                   </p>
                 </div>
               )}
